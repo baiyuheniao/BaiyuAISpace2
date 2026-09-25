@@ -110,6 +110,18 @@
 - [x] **活动时间线**：消息 + 日志合并展示，`scheduled_trigger` 定时触发有专属条目
 - [x] **工具集**：`workspace_message` / `workspace_agent_list` / `workspace_asks` / `workspace_log` / `workspace_meeting`（人人可用）；`workspace_create_agent` / `workspace_approve_sleep` / `workspace_reject_sleep`（主 Agent 专属）；`workspace_sleep`（子 Agent 专属）
 
+### 记忆系统（Memory）
+
+- [x] **长期记忆**：跨会话记住用户偏好与事实，独立 SQLite 库（`memdir/memory.sqlite`）+ 向量索引
+- [x] **后台整理**：闲置时自动压缩、合并、遗忘旧记忆（dream 机制）
+- [x] **用户可控**：记忆面板查看 / 审阅 / 遗忘条目，可恢复快照，可整体开关
+
+### 迁移中心（Migration Center）
+
+- [x] **一键导入外部 Agent 配置**：自动探测 Claude Code（`~/.claude`）/ Codex（`~/.codex`）的 MCP 服务器与 Skill，预览后选择性导入
+- [x] **凭证不迁移**：环境变量值、请求头、密钥不会复制进来，避免敏感信息泄露
+- [x] **项目规则文件**：扫描并编辑项目级规则文件（如 CLAUDE.md / AGENTS.md），可直接转成 Skill
+
 ### 定时任务（Scheduler）
 
 - [x] **独立侧边栏模块**：与 RAG / MCP 并列，全局管理所有定时任务
@@ -160,6 +172,44 @@ graph LR
 - **Pinia**：状态管理，持久化存储
 - **SQLite（rusqlite）**：本地持久化，WAL 模式
 - **marked + highlight.js + Mermaid + DOMPurify**：消息渲染与 XSS 防护
+
+***
+
+## 📦 用户数据存储
+
+所有数据都在本地，分四个位置（Windows 路径为例）：
+
+**1. 主数据库 `%APPDATA%\com.baiyu.aispace\app.db`**（SQLite，WAL 模式）
+
+路径由 Tauri identifier（`com.baiyu.aispace`）决定。一个库装全部结构化数据：
+
+| 数据 | 表 |
+| --- | --- |
+| 聊天会话 / 消息 / 上下文压缩 | `sessions`、`messages`、`context_compactions` |
+| MCP 服务器配置 | `mcp_servers`（api_key 只存占位符，真密钥在密钥链） |
+| Skill 定义 | `skills` |
+| Agent Team 工作组 | `workspaces`、`workspace_agents`、`workspace_messages`、`workspace_logs`、`workspace_pending_events`、`workspace_agent_tasks` |
+| 定时任务 | `schedules` |
+| RAG 知识库（含向量） | `knowledge_bases`、`documents`、`chunks`、`vectors`（向量以 f32 BLOB 直接存此库） |
+
+**2. 同目录（`%APPDATA%\com.baiyu.aispace\`）的其他数据**
+
+- `memdir/memory.sqlite`：记忆系统独立 SQLite 库（`memory_entries`、`memory_vectors`、`memory_audit` 等）
+- `window-preferences.json`：窗口位置 / 尺寸 / 启动模式
+- `skills/<skill_id>/resources/`：Skill 资源文件
+- WebView2 profile（含 localStorage）：界面设置与 API 配置元数据（主题、字体、各 API 配置的名称/Base URL/模型列表等；**apiKey 字段不落盘**，只存内存 + 密钥链）
+
+**3. 日志 `%APPDATA%\BaiyuAISpace2\logs\app_<日期>.log`**
+
+注意：日志目录名是 `BaiyuAISpace2`，与数据库目录 `com.baiyu.aispace` **不是同一个**，找日志别走错。
+
+**4. 系统密钥链**（Windows Credential Manager / macOS Keychain / Linux Secret Service）
+
+所有明文密钥只存这里，不进 SQLite、不进 localStorage：
+
+- LLM API 密钥：service `BaiyuAISpace`，条目 `api_keys_{provider}`
+- Embedding / Reranker 密钥：按配置 ID 存（如 `emb_{config_id}`）
+- MCP 服务器密钥：service `mcp_api_key`，条目 `{server_id}_api_key`
 
 ***
 
@@ -241,7 +291,10 @@ BaiyuAISpace2/
 │   ├── components/
 │   │   ├── Layout.vue          # 侧边栏 + 主布局（序号编辑式导航）
 │   │   ├── ChatInput.vue       # 输入区（附件/文档/MCP/RAG/Skill/思考模式）
-│   │   └── ChatMessage.vue     # 消息渲染（Markdown/Mermaid/HTML 预览）
+│   │   ├── ChatMessage.vue     # 消息渲染（Markdown/Mermaid/HTML 预览）
+│   │   ├── ChatSidePanel.vue   # 对话侧栏（上下文/工具状态）
+│   │   ├── MemoryPanel.vue     # 记忆面板
+│   │   └── TokenCount.vue      # Token 计数显示
 │   ├── views/
 │   │   ├── ChatView.vue        # 对话页
 │   │   ├── AgentTeamView.vue   # Agent 工作组
@@ -249,7 +302,12 @@ BaiyuAISpace2/
 │   │   ├── SkillsView.vue      # Skill 管理 + 预设库
 │   │   ├── KnowledgeBaseView.vue # 知识库管理
 │   │   ├── MCPView.vue         # MCP 管理 + 预设库
+<<<<<<< HEAD
 │   │   ├── LocalDeployView.vue # 本地部署（Ollama/LM Studio 两个 Tab）
+=======
+│   │   ├── LocalDeployView.vue # 本地部署（Ollama/LM Studio/Docker 三个 Tab）
+│   │   ├── MigrationCenterView.vue # 迁移中心（导入 Claude Code / Codex 的 MCP 与 Skill）
+>>>>>>> 1805d16 (docs: readme 补充记忆系统、迁移中心与用户数据存储说明)
 │   │   ├── HistoryView.vue     # 历史记录
 │   │   └── SettingsView.vue    # 设置（LLM/Embedding/Reranker API 配置）
 │   ├── stores/
@@ -266,17 +324,24 @@ BaiyuAISpace2/
 │   └── router/index.ts
 ├── src-tauri/src/
 │   ├── main.rs                 # 入口：命令注册、DB 初始化、调度循环启动
-│   ├── db.rs                   # 会话/消息 SQLite 存储
+│   ├── db.rs                   # 主 SQLite（会话/消息/MCP/Skill 表）
+│   ├── memory.rs               # 记忆系统（memdir/memory.sqlite）
 │   ├── secure_storage.rs       # API 密钥系统密钥链存储
+│   ├── types.rs                # 共享类型定义
+│   ├── workspace_smoke_test.rs # Agent Team 冒烟测试
 │   ├── commands/
 │   │   ├── llm.rs              # LLM 流式调用（多 provider、思考模式、工具循环、Prompt Caching）
 │   │   ├── mcp.rs              # MCP 服务器管理与工具调用
 │   │   ├── skills.rs           # Skill 存储 + 资源文件
+│   │   ├── importer.rs         # 迁移中心后端（导入外部 Agent 配置）
+│   │   ├── file_tools.rs       # 文件访问工具
+│   │   ├── constants.rs        # 共享常量
 │   │   ├── local_model.rs      # Ollama 安装/服务/模型管理
 │   │   ├── lmstudio.rs         # LM Studio 集成
 │   │   └── app_update.rs       # 应用内自动更新检测
 │   ├── workspace/              # Agent Team 后端
-│   │   ├── commands.rs         # Tauri 命令 + Agent 循环 + 会议逻辑
+│   │   ├── commands.rs         # Tauri 命令 + Agent 循环
+│   │   ├── meeting.rs          # 圆桌会议逻辑
 │   │   ├── db.rs
 │   │   └── types.rs
 │   ├── scheduler/              # 定时任务后端
@@ -289,7 +354,9 @@ BaiyuAISpace2/
 │       ├── embedding.rs        # Embedding API 调用
 │       ├── retrieval.rs        # 混合检索（流式 top-k 堆）
 │       ├── reranker.rs         # Cohere 兼容精排
-│       └── db.rs               # 向量存储
+│       ├── search_text.rs      # 关键词分词 / FTS
+│       ├── db.rs               # 向量存储
+│       └── types.rs
 └── package.json
 ```
 
