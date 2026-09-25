@@ -1572,6 +1572,7 @@ const providerOptions = computed(() => settings.presetProviderOptions);
             >
               <template #suffix>轮</template>
             </n-input-number>
+          </div>
 
           <div class="settings-group-title">系统行为</div>
 
@@ -1748,7 +1749,6 @@ const providerOptions = computed(() => settings.presetProviderOptions);
               </template>
               此操作将永久删除全部会话、聊天记录、MCP 服务器配置、Skill，且无法恢复，确定继续？
             </n-popconfirm>
-          </div>
           </div>
         </n-card>
 
