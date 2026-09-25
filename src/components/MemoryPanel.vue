@@ -213,7 +213,7 @@ onMounted(load);
           ><n-input-number
             v-model:value="config.context_tokens"
             :min="4000"
-            :max="200000"
+            :max="1024000"
             placeholder="请输入模型可承受的上下文预算"
         /></n-form-item>
         <n-form-item label="记忆注入预算（估算 token）"
