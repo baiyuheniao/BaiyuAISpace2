@@ -43,7 +43,7 @@ impl Default for Settings {
             capture: true,
             inject: true,
             auto_compact: true,
-            context_tokens: 24000,
+            context_tokens: 1024000,
             injection_tokens: 2000,
             stale_days: 7,
             dreaming: false,
@@ -660,7 +660,7 @@ pub fn memory_save_settings(
     state: tauri::State<'_, MemoryState>,
     mut settings: Settings,
 ) -> Result<(), String> {
-    settings.context_tokens = settings.context_tokens.clamp(4000, 200000);
+    settings.context_tokens = settings.context_tokens.clamp(4000, 1024000);
     settings.injection_tokens = settings.injection_tokens.clamp(256, 8000);
     settings.stale_days = settings.stale_days.clamp(1, 3650);
     if settings.dreaming
