@@ -111,6 +111,8 @@ impl Database {
                 timestamp INTEGER NOT NULL,
                 error TEXT,
                 token_usage TEXT,
+                thinking TEXT,
+                thinking_blocks TEXT,
                 FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
             )
             "#,
@@ -124,6 +126,23 @@ impl Database {
         ).unwrap_or(false);
         if !has_token_usage {
             self.conn.execute("ALTER TABLE messages ADD COLUMN token_usage TEXT", [])?;
+        }
+
+        // 思考内容（reasoning 文本 + Anthropic 思考块原文）同样入库：之前只存在
+        // 前端内存里，重启应用后历史消息就丢掉了思考，于是「回传历史思考内容」
+        // 在重启后自然失效（Anthropic 还要求回传的块“完整且未修改”，丢掉一部分
+        // 反而会让后面的块也失效）。两列都存文本：thinking 是纯文本，
+        // thinking_blocks 是块的 JSON 数组字符串。
+        for column in ["thinking", "thinking_blocks"] {
+            let exists = self.conn.query_row(
+                &format!("SELECT 1 FROM pragma_table_info('messages') WHERE name = '{column}'"),
+                [],
+                |_| Ok(true),
+            ).unwrap_or(false);
+            if !exists {
+                self.conn.execute(&format!("ALTER TABLE messages ADD COLUMN {column} TEXT"), [])?;
+                log::info!("Database migration: added messages.{column} column");
+            }
         }
 
         // 压缩记录与原消息分表保存：UI/导出继续读取完整消息，模型请求才按这个
@@ -322,14 +341,23 @@ impl Database {
         message: &ChatMessage,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let token_usage = message.token_usage.as_ref().map(serde_json::to_string).transpose()?;
+        // 思考块以 JSON 数组字符串落库（空数组存 NULL，保持老数据形状一致）
+        let thinking_blocks = message
+            .thinking_blocks
+            .as_ref()
+            .filter(|blocks| !blocks.is_empty())
+            .map(serde_json::to_string)
+            .transpose()?;
         self.conn.execute(
             r#"
-            INSERT INTO messages (id, session_id, role, content, timestamp, error, token_usage)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO messages (id, session_id, role, content, timestamp, error, token_usage, thinking, thinking_blocks)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 content = excluded.content,
                 error = excluded.error,
-                token_usage = excluded.token_usage
+                token_usage = excluded.token_usage,
+                thinking = excluded.thinking,
+                thinking_blocks = excluded.thinking_blocks
             "#,
             rusqlite::params![
                 message.id,
@@ -339,6 +367,8 @@ impl Database {
                 message.timestamp,
                 message.error.as_deref().unwrap_or(""),
                 token_usage,
+                message.thinking,
+                thinking_blocks,
             ],
         )?;
 
@@ -382,7 +412,7 @@ impl Database {
         
         let mut stmt = self.conn.prepare(
             r#"
-            SELECT id, role, content, timestamp, error, token_usage
+            SELECT id, role, content, timestamp, error, token_usage, thinking, thinking_blocks
             FROM messages 
             WHERE session_id = ? 
             ORDER BY timestamp ASC
@@ -392,6 +422,8 @@ impl Database {
         let rows = stmt.query_map([session_id], |row| {
             let error: Option<String> = row.get(4)?;
             let token_usage_json: Option<String> = row.get(5)?;
+            let thinking: Option<String> = row.get(6)?;
+            let thinking_blocks_json: Option<String> = row.get(7)?;
             Ok(ChatMessage {
                 id: row.get(0)?,
                 role: row.get(1)?,
@@ -400,6 +432,12 @@ impl Database {
                 error: if error.as_deref() == Some("") { None } else { error },
                 images: vec![],
                 videos: vec![],
+                // 空字符串当作没有思考内容，避免前端拿到 Some("") 又当成有思考去回传
+                thinking: thinking.filter(|t| !t.is_empty()),
+                thinking_blocks: thinking_blocks_json
+                    .as_deref()
+                    .and_then(|value| serde_json::from_str(value).ok())
+                    .filter(|blocks: &Vec<serde_json::Value>| !blocks.is_empty()),
                 token_usage: token_usage_json.as_deref().and_then(|value| serde_json::from_str(value).ok()),
             })
         })?;
@@ -685,3 +723,110 @@ impl Database {
 /// 数据库状态封装结构
 /// 用于在 Tauri 应用中共享数据库实例
 pub struct DbState(pub Arc<tokio::sync::Mutex<Database>>);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 内存库 + 一条会话，够 save_message/get_messages 用
+    fn memory_db() -> Database {
+        let db = Database {
+            path: ":memory:".to_string(),
+            conn: rusqlite::Connection::open_in_memory().expect("open in-memory db"),
+        };
+        db.init().expect("init schema");
+        db.conn
+            .execute(
+                "INSERT INTO sessions (id,title,provider,model,api_config_id,created_at,updated_at) \
+                 VALUES ('s1','标题','anthropic','claude-opus-4-8','',0,0)",
+                [],
+            )
+            .expect("insert session");
+        db
+    }
+
+    fn message_with_thinking() -> ChatMessage {
+        ChatMessage {
+            id: "m1".to_string(),
+            role: "assistant".to_string(),
+            content: "答案是 42".to_string(),
+            timestamp: 1,
+            error: None,
+            images: vec![],
+            videos: vec![],
+            thinking: Some("先算一下".to_string()),
+            thinking_blocks: Some(vec![serde_json::json!({
+                "type": "thinking", "thinking": "先算一下", "signature": "sig-abc"
+            })]),
+            token_usage: None,
+        }
+    }
+
+    #[test]
+    fn thinking_and_blocks_round_trip_through_the_database() {
+        let db = memory_db();
+        db.save_message("s1", &message_with_thinking()).expect("save");
+
+        let messages = db.get_messages("s1").expect("read");
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].thinking.as_deref(), Some("先算一下"));
+        let blocks = messages[0].thinking_blocks.as_ref().expect("思考块必须入库并读回");
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0]["signature"], "sig-abc", "签名必须原样存回来");
+    }
+
+    #[test]
+    fn empty_thinking_is_stored_as_null_not_as_an_empty_value() {
+        let db = memory_db();
+        let mut message = message_with_thinking();
+        message.id = "m2".to_string();
+        message.thinking = Some(String::new());
+        message.thinking_blocks = Some(vec![]);
+        db.save_message("s1", &message).expect("save");
+
+        let messages = db.get_messages("s1").expect("read");
+        assert_eq!(messages[0].thinking, None, "空字符串当成没有思考内容");
+        assert_eq!(
+            messages[0].thinking_blocks, None,
+            "空数组不入库：否则前端会以为有思考块要回传"
+        );
+    }
+
+    #[test]
+    fn migration_adds_thinking_columns_to_an_old_messages_table() {
+        // 老版本库：messages 表只有 token_usage，没有思考两列
+        let conn = rusqlite::Connection::open_in_memory().expect("open in-memory db");
+        conn.execute_batch(
+            r#"
+            CREATE TABLE sessions (
+                id TEXT PRIMARY KEY, title TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL,
+                api_config_id TEXT NOT NULL DEFAULT '', working_directory TEXT,
+                file_access_mode TEXT NOT NULL DEFAULT 'none', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE messages (
+                id TEXT PRIMARY KEY, session_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL,
+                timestamp INTEGER NOT NULL, error TEXT, token_usage TEXT
+            );
+            INSERT INTO sessions (id,title,provider,model,api_config_id,created_at,updated_at)
+                VALUES ('s1','标题','openai','gpt-4o','',0,0);
+            INSERT INTO messages (id,session_id,role,content,timestamp)
+                VALUES ('old','s1','assistant','旧消息',1);
+            "#,
+        )
+        .expect("legacy schema");
+
+        let db = Database { path: ":memory:".to_string(), conn };
+        db.init().expect("迁移应该能在老库上跑通");
+
+        // 老消息读回来仍然可用，只是没有思考内容
+        let messages = db.get_messages("s1").expect("read");
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].content, "旧消息");
+        assert_eq!(messages[0].thinking, None);
+
+        // 迁移后新消息能正常带上思考
+        db.save_message("s1", &message_with_thinking()).expect("save after migration");
+        let messages = db.get_messages("s1").expect("read after migration");
+        assert!(messages.iter().any(|m| m.thinking.as_deref() == Some("先算一下")));
+    }
+}

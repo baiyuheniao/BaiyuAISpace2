@@ -50,7 +50,10 @@ import {
   NModal,
   NIcon,
   NText,
-  NEmpty
+  NEmpty,
+  NDropdown,
+  NProgress,
+  NDatePicker
 } from "naive-ui";
 import { useMessage } from "@/composables/useNotify";
 import {
@@ -66,6 +69,12 @@ import {
   type ColorTone
 } from "@/stores/settings";
 import {
+  useSubscriptionStore,
+  SUBSCRIPTION_PROVIDERS,
+  type SubscriptionProvider,
+  type SubscriptionSourceInfo,
+} from "@/stores/subscription";
+import {
   KeyOutline,
   InformationCircleOutline,
   DocumentTextOutline,
@@ -76,6 +85,8 @@ import {
   LinkOutline,
   CubeOutline,
   SettingsOutline,
+  CardOutline,
+  RefreshOutline,
 } from "@vicons/ionicons5";
 import { isModifierOnly, acceleratorFromEvent } from "@/utils/hotkey";
 
@@ -215,6 +226,20 @@ onMounted(async () => {
     currentAppVersion.value = await getVersion();
   } catch {
     // 读取失败不影响其他功能，留空即可
+  }
+});
+
+// 进入设置页时加载订阅连接状态并扫描官方 CLI 凭证
+onMounted(async () => {
+  try {
+    await subscription.refreshStatuses();
+  } catch {
+    // keyring 不可用时不阻断页面
+  }
+  try {
+    await subscription.detectSources();
+  } catch {
+    // 检测失败时用户仍可手动粘贴 Token
   }
 });
 
@@ -444,6 +469,107 @@ const showRerankerEditModal = ref(false);
 
 /** Reranker API 配置 - 当前编辑的配置对象 */
 const editingRerankerConfig = ref<RerankerApiConfig | null>(null);
+
+// ============ 订阅连接（OpenAI / Anthropic / Kimi 官方订阅） ============
+
+const subscription = useSubscriptionStore();
+
+/** 手动粘贴 Token 弹窗 */
+const showTokenModal = ref(false);
+
+/** 手动粘贴 Token 表单 */
+const tokenForm = ref({
+  provider: "openai" as SubscriptionProvider,
+  access: "",
+  accountId: "",
+  expiresMs: null as number | null,
+});
+
+const SOURCE_KIND_NAMES: Record<string, string> = {
+  codex_cli: "codex CLI",
+  claude_cli: "Claude Code",
+  kimi_cli: "Kimi Code CLI",
+  pi_agent: "Pi auth.json",
+  manual: "手动粘贴",
+};
+
+const sourceKindName = (source?: string | null): string =>
+  (source && SOURCE_KIND_NAMES[source]) || source || "";
+
+/** 某家检测到的可导入来源 */
+const sourcesFor = (provider: SubscriptionProvider): SubscriptionSourceInfo[] =>
+  subscription.sources.filter((s) => s.provider === provider);
+
+/** 连接下拉选项：检测到的来源 + 手动粘贴 */
+const connectOptions = (provider: SubscriptionProvider) => [
+  ...sourcesFor(provider).map((s) => ({
+    label: `从 ${sourceKindName(s.source)} 导入`,
+    key: `src:${s.path}`,
+  })),
+  { label: "手动粘贴 Access Token", key: "manual" },
+];
+
+/** 处理连接下拉选择 */
+const handleConnectSelect = async (provider: SubscriptionProvider, key: string) => {
+  if (key === "manual") {
+    tokenForm.value = { provider, access: "", accountId: "", expiresMs: null };
+    showTokenModal.value = true;
+    return;
+  }
+  if (key.startsWith("src:")) {
+    try {
+      await subscription.connect(provider, key.slice(4));
+      message.success(`${SUBSCRIPTION_PROVIDERS.find((p) => p.id === provider)?.name} 订阅已连接`);
+    } catch (error) {
+      message.error(`连接订阅失败：${error}`);
+    }
+  }
+};
+
+/** 保存手动粘贴的 Token */
+const handleSaveToken = async () => {
+  if (!tokenForm.value.access.trim()) {
+    message.error("请输入 Access Token");
+    return;
+  }
+  try {
+    await subscription.saveToken(
+      tokenForm.value.provider,
+      tokenForm.value.access.trim(),
+      tokenForm.value.accountId.trim() || undefined,
+      tokenForm.value.expiresMs ?? undefined
+    );
+    showTokenModal.value = false;
+    message.success("订阅已连接");
+  } catch (error) {
+    message.error(`保存订阅凭证失败：${error}`);
+  }
+};
+
+/** 查询某家订阅额度 */
+const handleQueryQuota = async (provider: SubscriptionProvider) => {
+  try {
+    await subscription.queryQuota(provider);
+  } catch (error) {
+    message.error(`${error}`);
+  }
+};
+
+/** 断开订阅连接 */
+const handleDisconnect = async (provider: SubscriptionProvider) => {
+  try {
+    await subscription.disconnect(provider);
+    message.success("已断开订阅连接");
+  } catch (error) {
+    message.error(`断开订阅失败：${error}`);
+  }
+};
+
+/** 格式化过期时间 */
+const formatExpires = (ms?: number | null): string => {
+  if (!ms) return "未知";
+  return new Date(ms).toLocaleString();
+};
 
 // ============ 表单数据状态 ============
 
@@ -1076,6 +1202,208 @@ const providerOptions = computed(() => settings.presetProviderOptions);
           </template>
         </n-card>
 
+        <!-- 订阅连接卡片：OpenAI / Anthropic / Kimi 官方订阅 -->
+        <n-card
+          class="settings-card"
+          :bordered="false"
+        >
+          <template #header>
+            <div class="card-header">
+              <n-icon
+                :size="20"
+                depth="3"
+              >
+                <CardOutline />
+              </n-icon>
+              <span>订阅连接</span>
+              <n-button
+                quaternary
+                size="small"
+                :loading="subscription.isDetecting"
+                @click="subscription.detectSources()"
+              >
+                <template #icon>
+                  <n-icon><RefreshOutline /></n-icon>
+                </template>
+                检测官方 CLI 凭证
+              </n-button>
+            </div>
+          </template>
+
+          <n-list hoverable>
+            <n-list-item
+              v-for="meta in SUBSCRIPTION_PROVIDERS"
+              :key="meta.id"
+            >
+              <n-thing>
+                <template #header>
+                  <n-space align="center">
+                    <span>{{ meta.name }}</span>
+                    <n-tag
+                      v-if="subscription.statuses[meta.id]?.connected"
+                      size="small"
+                      :bordered="false"
+                    >
+                      已连接
+                    </n-tag>
+                    <n-tag
+                      v-else
+                      size="small"
+                      :bordered="false"
+                      type="default"
+                    >
+                      未连接
+                    </n-tag>
+                    <n-tag
+                      v-if="subscription.statuses[meta.id]?.expired"
+                      size="small"
+                      :bordered="false"
+                    >
+                      已过期
+                    </n-tag>
+                  </n-space>
+                </template>
+
+                <template #description>
+                  <n-space
+                    vertical
+                    size="small"
+                  >
+                    <!-- 已连接：账号 / 来源 / 过期时间 -->
+                    <template v-if="subscription.statuses[meta.id]?.connected">
+                      <n-text depth="3">
+                        <n-icon
+                          :size="14"
+                          style="margin-right: 4px;"
+                        >
+                          <CheckmarkCircle />
+                        </n-icon>
+                        来源：{{ sourceKindName(subscription.statuses[meta.id]?.source) }}
+                        <template v-if="subscription.statuses[meta.id]?.accountId">
+                          ，账号：{{ subscription.statuses[meta.id]?.accountId }}
+                        </template>
+                      </n-text>
+                      <n-text depth="3">
+                        <n-icon
+                          :size="14"
+                          style="margin-right: 4px;"
+                        >
+                          <CubeOutline />
+                        </n-icon>
+                        过期时间：{{ formatExpires(subscription.statuses[meta.id]?.expires) }}
+                        <template v-if="subscription.statuses[meta.id]?.maskedAccess">
+                          ，Token：{{ subscription.statuses[meta.id]?.maskedAccess }}
+                        </template>
+                      </n-text>
+                      <!-- 额度窗口 -->
+                      <template v-if="subscription.quotas[meta.id]">
+                        <div
+                          v-for="w in subscription.quotas[meta.id]?.windows"
+                          :key="w.label"
+                          class="quota-window"
+                        >
+                          <div class="quota-window-head">
+                            <n-text
+                              depth="3"
+                              style="font-size: 12px;"
+                            >
+                              {{ w.label }}
+                            </n-text>
+                            <n-text
+                              depth="3"
+                              style="font-size: 12px;"
+                            >
+                              <template v-if="w.percent != null">已用 {{ w.percent }}%</template>
+                              <template v-if="w.resetsAt">，重置于 {{ w.resetsAt }}</template>
+                            </n-text>
+                          </div>
+                          <n-progress
+                            v-if="w.percent != null"
+                            type="line"
+                            :percentage="Math.min(100, Math.max(0, w.percent))"
+                            :color="'#000000'"
+                            :rail-color="'#F5F5F5'"
+                            :height="6"
+                            :show-indicator="false"
+                            style="margin-top: 2px;"
+                          />
+                        </div>
+                      </template>
+                    </template>
+                    <!-- 未连接：提示官方 CLI -->
+                    <n-text
+                      v-else
+                      depth="3"
+                    >
+                      使用 {{ meta.cliHint }} 登录后，点右上角「连接」导入订阅凭证；没有 CLI 也可手动粘贴 Access Token
+                    </n-text>
+                  </n-space>
+                </template>
+
+                <template #header-extra>
+                  <n-space>
+                    <!-- 连接下拉 -->
+                    <n-dropdown
+                      v-if="!subscription.statuses[meta.id]?.connected"
+                      trigger="click"
+                      :options="connectOptions(meta.id)"
+                      @select="(key: string) => handleConnectSelect(meta.id, key)"
+                    >
+                      <n-button
+                        size="small"
+                        type="primary"
+                      >
+                        连接
+                      </n-button>
+                    </n-dropdown>
+                    <!-- 已连接：查询额度 / 断开 -->
+                    <template v-else>
+                      <n-button
+                        size="small"
+                        :loading="subscription.quotaLoading[meta.id]"
+                        @click="handleQueryQuota(meta.id)"
+                      >
+                        查询额度
+                      </n-button>
+                      <n-popconfirm
+                        positive-text="断开"
+                        negative-text="取消"
+                        @positive-click="handleDisconnect(meta.id)"
+                      >
+                        <template #trigger>
+                          <n-button
+                            quaternary
+                            size="small"
+                          >
+                            断开
+                          </n-button>
+                        </template>
+                        确定断开 {{ meta.name }} 订阅连接？只删除本应用保存的凭证，不影响官方 CLI。
+                      </n-popconfirm>
+                    </template>
+                  </n-space>
+                </template>
+              </n-thing>
+            </n-list-item>
+          </n-list>
+
+          <!-- 卡片底部提示 -->
+          <template #footer>
+            <n-text
+              depth="3"
+              style="font-size: 12px;"
+            >
+              <n-icon
+                :size="12"
+                style="margin-right: 4px;"
+              >
+                <CheckmarkCircle />
+              </n-icon>
+              订阅凭证复用官方 CLI 的 OAuth 登录，只读取不代刷新；凭证过期后运行对应官方 CLI 任意命令刷新，再重新导入。凭证存系统密钥链加密存储。
+            </n-text>
+          </template>
+        </n-card>
+
         <!-- Embedding API 配置卡片 -->
         <n-card
           class="settings-card"
@@ -1572,6 +1900,16 @@ const providerOptions = computed(() => settings.presetProviderOptions);
             >
               <template #suffix>轮</template>
             </n-input-number>
+          </div>
+
+          <div class="general-setting-item">
+            <div class="general-setting-text">
+              <span class="general-setting-label">回传历史思考内容</span>
+              <n-text depth="3" style="font-size: 12px;">
+                开启后，历史消息里模型自己的思考过程会随请求一并回传给服务商，让模型接着上一轮的推理继续想，而不是每轮从零开始。仅对官方支持这种用法的服务商生效（Anthropic、Kimi、DeepSeek、阿里云 Qwen3.6+、智谱 GLM，以及本地/自定义网关）；其余服务商即使打开也不会回传。思考内容本身不入库，重启应用后历史思考不再保留，自然也就无从回传。默认关闭：打开会增加每轮请求的输入 token。
+              </n-text>
+            </div>
+            <n-switch v-model:value="settings.includeThinkingHistory" />
           </div>
 
           <div class="settings-group-title">系统行为</div>
@@ -2395,6 +2733,59 @@ const providerOptions = computed(() => settings.presetProviderOptions);
       </div>
     </n-modal>
 
+    <!-- 订阅连接 - 手动粘贴 Access Token 弹窗 -->
+    <n-modal
+      v-model:show="showTokenModal"
+      preset="card"
+      style="width: 480px"
+      :mask-closable="false"
+    >
+      <template #header>
+        连接 {{ SUBSCRIPTION_PROVIDERS.find((p) => p.id === tokenForm.provider)?.name }} 订阅
+      </template>
+      <n-form label-placement="top">
+        <n-form-item
+          label="Access Token"
+          required
+        >
+          <n-input
+            v-model:value="tokenForm.access"
+            type="textarea"
+            :rows="4"
+            placeholder="粘贴 access token"
+          />
+        </n-form-item>
+        <n-form-item label="账号 ID（可选）">
+          <n-input
+            v-model:value="tokenForm.accountId"
+            placeholder="OpenAI 查询额度需要，对应 auth.json 里的 account_id"
+          />
+        </n-form-item>
+        <n-form-item label="过期时间（可选）">
+          <n-date-picker
+            v-model:value="tokenForm.expiresMs"
+            type="datetime"
+            clearable
+            placeholder="选择 token 过期时间"
+            style="width: 100%"
+          />
+        </n-form-item>
+      </n-form>
+      <template #footer>
+        <n-space justify="end">
+          <n-button @click="showTokenModal = false">
+            取消
+          </n-button>
+          <n-button
+            type="primary"
+            @click="handleSaveToken"
+          >
+            保存
+          </n-button>
+        </n-space>
+      </template>
+    </n-modal>
+
   </n-layout>
 </template>
 
@@ -2441,6 +2832,17 @@ const providerOptions = computed(() => settings.presetProviderOptions);
   font-weight: 700;
   line-height: $leading-display;
   color: $ink;
+}
+
+/* 订阅连接 - 额度窗口 */
+.quota-window {
+  max-width: 480px;
+
+  .quota-window-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+  }
 }
 
 /* 设置卡片样式 */

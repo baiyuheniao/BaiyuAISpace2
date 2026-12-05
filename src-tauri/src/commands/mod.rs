@@ -24,3 +24,4 @@ pub mod lmstudio;
 pub mod local_model;
 pub mod mcp;
 pub mod skills;
+pub mod subscription;

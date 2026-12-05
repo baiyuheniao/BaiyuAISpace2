@@ -37,7 +37,11 @@ export interface Message {
   content: string; // 消息内容
   timestamp: number; // 时间戳 (毫秒)
   streaming?: boolean; // 是否正在流式输出
-  thinking?: string; // 思考过程（思考型模型的 reasoning 增量累积，仅内存态、不入库）
+  thinking?: string; // 思考过程（思考型模型的 reasoning 增量累积，随消息入库）
+  // Anthropic 思考块原文（thinking / redacted_thinking，含 signature），按模型
+  // 返回顺序累积。Anthropic 要求回传的思考块完整未修改，所以这里存后端发来的
+  // 原始块对象，而不是从 thinking 文本重新拼的。与 thinking 一起随消息入库。
+  thinkingBlocks?: unknown[];
   error?: string; // 错误信息 (如果有)
   files?: Array<{
     // 附件文件列表
@@ -91,6 +95,9 @@ interface StreamChunk {
   message_id: string; // 消息 ID
   content: string; // 增量内容
   is_thinking?: boolean; // 是否思考过程增量（归到 thinking 字段而非正文）
+  // Anthropic 思考块原文（thinking / redacted_thinking，含 signature）。
+  // 后端在块收齐时整块发一次，前端只负责原样存进消息，后续请求再原样回传。
+  thinking_block?: unknown;
   done: boolean; // 是否完成
 }
 
@@ -136,6 +143,10 @@ interface DbMessage {
   timestamp: number;
   error?: string;
   token_usage?: TokenUsage;
+  /** 思考过程文本（思考型模型的 reasoning，同一张表里持久化） */
+  thinking?: string;
+  /** Anthropic 思考块原文（含 signature）；后端按 JSON 字符串存，接口上是数组 */
+  thinking_blocks?: unknown[];
 }
 
 /**
@@ -238,6 +249,9 @@ export const useChatStore = defineStore("chat", () => {
         timestamp: message.timestamp,
         error: message.error,
         tokenUsage: message.token_usage,
+        // 思考内容随消息一起持久化：重启后仍然能把上一轮的思考回传给服务商
+        thinking: message.thinking ?? undefined,
+        thinkingBlocks: message.thinking_blocks ?? undefined,
       }))
     ),
   });
@@ -366,6 +380,13 @@ export const useChatStore = defineStore("chat", () => {
 
       // 累加内容 (打字机效果)。思考型模型的思考增量单独归到 thinking 字段，
       // 由 ChatMessage.vue 的"思考过程"折叠区展示，不混入正文、也不入库
+      if (chunk.thinking_block) {
+        // Anthropic 思考块：整块原样留存，顺序就是模型返回的顺序
+        reply.message.thinkingBlocks = [
+          ...(reply.message.thinkingBlocks ?? []),
+          chunk.thinking_block,
+        ];
+      }
       if (chunk.is_thinking) {
         reply.message.thinking = (reply.message.thinking ?? "") + chunk.content;
       } else {
@@ -477,6 +498,10 @@ export const useChatStore = defineStore("chat", () => {
         timestamp: message.timestamp,
         error: message.error,
         token_usage: message.tokenUsage,
+        // 思考过程（含 Anthropic 思考块原文）一并入库：以前只存内存，重启就
+        // 丢了思考，导致“重启后不再回传历史思考”成为默认行为
+        thinking: message.thinking,
+        thinking_blocks: message.thinkingBlocks,
       };
       await invoke("save_message_cmd", {
         sessionId,
@@ -673,6 +698,8 @@ export const useChatStore = defineStore("chat", () => {
           error: m.error,
           images: m.images ?? [],
           videos: m.videos ?? [],
+          thinking: m.thinking,
+          thinking_blocks: m.thinkingBlocks,
         }));
 
       // ============ 全局 System Prompt ============
@@ -696,6 +723,8 @@ export const useChatStore = defineStore("chat", () => {
             error: undefined,
             images: [],
             videos: [],
+            thinking: undefined,
+            thinking_blocks: undefined,
           });
         }
       }
@@ -716,6 +745,7 @@ export const useChatStore = defineStore("chat", () => {
         activeSkillIds: activeSkillIds.value,
         enableSkillAutonomy: skillAutonomyEnabled.value,
         enableThinking: thinkingEnabled.value,
+        includeThinkingHistory: settings.includeThinkingHistory,
         maxTokens: config.maxTokens ?? null,
         retryCount: settings.retryCount,
         retryIntervalSecs: settings.retryIntervalSecs,

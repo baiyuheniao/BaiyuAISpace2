@@ -315,6 +315,12 @@ export const useSettingsStore = defineStore(
     const retryCount = ref(3);
     const retryIntervalSecs = ref(2);
 
+    // 是否把历史消息里的思考内容（reasoning）一并回传给服务商。
+    // 仅对官方支持"保留思考/思考回传"的服务商生效（Anthropic、Kimi、DeepSeek、
+    // 阿里云 Qwen3.6+、智谱 GLM，以及本地/自定义网关）；思考内容只保存在内存中，
+    // 重启应用后历史思考内容不再保留，也就无从回传。默认关闭。
+    const includeThinkingHistory = ref(false);
+
     // 普通 Chat 的工具调用轮数。Agent Team 使用自己的运行配置，不能共用这里的值。
     const maxToolRounds = ref(20);
     const fileReadLimitMb = ref(1);
@@ -728,6 +734,7 @@ export const useSettingsStore = defineStore(
       systemPrompt,
       retryCount,
       retryIntervalSecs,
+      includeThinkingHistory,
       maxToolRounds,
       fileReadLimitMb,
       fileListLimit,
@@ -772,7 +779,7 @@ export const useSettingsStore = defineStore(
   {
     persist: {
       key: "baiyu-aispace-settings",
-      paths: ["themeMode", "colorTone", "closeToTray", "errorSoundLevel", "sidebarInternalBordersEnabled", "fontSize", "showHotkey", "newSessionHotkey", "fullscreenHotkey", "startupWindowMode", "systemPrompt", "retryCount", "retryIntervalSecs", "maxToolRounds", "fileReadLimitMb", "fileListLimit", "fileSearchLimit", "allowLocalNetworkFetch", "chatContentWidth", "inputFocusLiftEnabled", "messageBorderEnabled", "chatMcpDefaultEnabled", "chatSkillAutonomyDefaultEnabled", "aiAvatar", "userAvatar", "aiName", "userName", "apiConfigs", "activeConfigId", "embeddingApiConfigs", "activeEmbeddingApiConfigId", "rerankerApiConfigs"],
+      paths: ["themeMode", "colorTone", "closeToTray", "errorSoundLevel", "sidebarInternalBordersEnabled", "fontSize", "showHotkey", "newSessionHotkey", "fullscreenHotkey", "startupWindowMode", "systemPrompt", "retryCount", "retryIntervalSecs", "includeThinkingHistory", "maxToolRounds", "fileReadLimitMb", "fileListLimit", "fileSearchLimit", "allowLocalNetworkFetch", "chatContentWidth", "inputFocusLiftEnabled", "messageBorderEnabled", "chatMcpDefaultEnabled", "chatSkillAutonomyDefaultEnabled", "aiAvatar", "userAvatar", "aiName", "userName", "apiConfigs", "activeConfigId", "embeddingApiConfigs", "activeEmbeddingApiConfigId", "rerankerApiConfigs"],
       // apiKey lives in secure storage (see saveApiKeyToSecureStorage) and is
       // only kept in these arrays in-memory for request building. Without
       // this serializer it would otherwise round-trip into plaintext
