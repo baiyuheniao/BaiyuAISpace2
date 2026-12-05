@@ -16,7 +16,6 @@ import { NLayout, NLayoutContent, NText } from "naive-ui";
 import LlmConfigCard from "./settings/LlmConfigCard.vue";
 import EmbeddingConfigCard from "./settings/EmbeddingConfigCard.vue";
 import RerankerConfigCard from "./settings/RerankerConfigCard.vue";
-import SubscriptionCard from "./settings/SubscriptionCard.vue";
 import GeneralSettingsCard from "./settings/GeneralSettingsCard.vue";
 import AboutCard from "./settings/AboutCard.vue";
 </script>
@@ -41,7 +40,6 @@ import AboutCard from "./settings/AboutCard.vue";
         <LlmConfigCard />
         <EmbeddingConfigCard />
         <RerankerConfigCard />
-        <SubscriptionCard />
         <GeneralSettingsCard />
         <AboutCard />
 

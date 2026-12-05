@@ -1645,6 +1645,7 @@ fn emit_stream_chunk(app_handle: &AppHandle, request: &SendMessageRequest, messa
         content,
         is_thinking,
         done,
+        thinking_block: None,
     });
 }
 
@@ -2328,7 +2329,7 @@ async fn finalize_turn(
             &rounds,
             mcp_tools,
             autonomous_skills,
-            turn_thinking_blocks,
+            &turn_thinking_blocks,
             max_tokens,
             request.enable_thinking,
             force_final,
