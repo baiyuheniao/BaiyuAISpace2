@@ -1003,8 +1003,6 @@ mod tests {
             error: None,
             images: vec![],
             videos: vec![],
-            thinking: None,
-            thinking_blocks: None,
             token_usage: None,
             tool_calls,
         }
@@ -1094,7 +1092,6 @@ mod tests {
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].content, "升级前的回复");
         assert_eq!(messages[0].tool_calls, None);
-        assert_eq!(messages[0].thinking, None);
     }
 
     // ---- 图片/视频附件落盘 ----
@@ -1121,8 +1118,6 @@ mod tests {
                 ImageAttachment { data: "/9j/4AAQ".into(), media_type: "image/jpeg".into() },
             ],
             videos: vec![VideoAttachment { data: "AAAAGGZ0eXA=".into(), media_type: "video/mp4".into() }],
-            thinking: None,
-            thinking_blocks: None,
             token_usage: None,
             tool_calls: None,
         }

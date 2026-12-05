@@ -302,12 +302,8 @@ BaiyuAISpace2/
 │   │   ├── SkillsView.vue      # Skill 管理 + 预设库
 │   │   ├── KnowledgeBaseView.vue # 知识库管理
 │   │   ├── MCPView.vue         # MCP 管理 + 预设库
-<<<<<<< HEAD
-│   │   ├── LocalDeployView.vue # 本地部署（Ollama/LM Studio 两个 Tab）
-=======
 │   │   ├── LocalDeployView.vue # 本地部署（Ollama/LM Studio/Docker 三个 Tab）
 │   │   ├── MigrationCenterView.vue # 迁移中心（导入 Claude Code / Codex 的 MCP 与 Skill）
->>>>>>> 1805d16 (docs: readme 补充记忆系统、迁移中心与用户数据存储说明)
 │   │   ├── HistoryView.vue     # 历史记录
 │   │   └── SettingsView.vue    # 设置（LLM/Embedding/Reranker API 配置）
 │   ├── stores/
