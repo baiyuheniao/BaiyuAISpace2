@@ -3406,7 +3406,7 @@ pub(crate) async fn auto_compact_messages(provider: &str, model: &str, api_key: 
     let source = serde_json::to_string(&old).map_err(|e|LLMError::ApiError(e.to_string()))?;
     // 每轮有界输入；超限不截掉关键早期决策，而是交给手动压缩处理。
     if source.len()>600_000 { return Err(LLMError::ApiError("历史超出自动摘要输入上限，请先手动压缩上下文".into())); }
-    let outcome = run_turn_with_cancel(provider,model,api_key,base_url,Some(COMPACTION_SYSTEM_PROMPT),&[serde_json::json!({"role":"user","content":source})],&[],Some(3000),false,true,false,Some(cancel)).await?;
+    let outcome = run_turn_with_cancel(provider,model,api_key,base_url,Some(COMPACTION_SYSTEM_PROMPT),&[serde_json::json!({"role":"user","content":source})],&[],Some(16000),false,true,false,Some(cancel)).await?;
     match outcome.outcome {
         TurnOutcome::Text(summary) if !summary.trim().is_empty() => Ok(Some(ContextCompaction {summary,preserve_from_timestamp:boundary,created_at:chrono::Utc::now().timestamp_millis()})),
         _ => Err(LLMError::ApiError("自动摘要未返回有效正文，完整历史已保留".into()))
@@ -3531,7 +3531,7 @@ pub async fn compact_chat_context(
         Some(COMPACTION_SYSTEM_PROMPT),
         &native_messages,
         &[],
-        Some(request.max_tokens.unwrap_or(3_000).clamp(1_000, 6_000)),
+        Some(request.max_tokens.unwrap_or(16_000).clamp(1_000, 256_000)),
         false,
         true,
         false,
