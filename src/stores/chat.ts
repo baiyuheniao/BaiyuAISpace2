@@ -66,6 +66,7 @@ export interface ToolCallInfo {
   toolName: string; // 工具名称
   arguments: string; // 调用参数（JSON 字符串）
   status: "calling" | "done" | "error"; // 当前状态
+  contentOffset?: number;
   result?: string; // 调用结果（JSON 字符串，仅 done/error 时有）
 }
 
@@ -118,6 +119,7 @@ interface ToolCallEvent {
   tool_name: string; // 工具名称
   arguments: string; // 调用参数 (JSON 字符串)
   status: "calling" | "done" | "error"; // 当前状态
+  contentOffset?: number;
   result?: string; // 调用结果 (JSON 字符串)
 }
 
@@ -147,6 +149,7 @@ interface DbMessage {
   thinking?: string;
   /** Anthropic 思考块原文（含 signature）；后端按 JSON 字符串存，接口上是数组 */
   thinking_blocks?: unknown[];
+  tool_calls?: ToolCallInfo[];
 }
 
 /**
@@ -252,6 +255,7 @@ export const useChatStore = defineStore("chat", () => {
         // 思考内容随消息一起持久化：重启后仍然能把上一轮的思考回传给服务商
         thinking: message.thinking ?? undefined,
         thinkingBlocks: message.thinking_blocks ?? undefined,
+        toolCalls: message.tool_calls ?? undefined,
       }))
     ),
   });
@@ -498,6 +502,7 @@ export const useChatStore = defineStore("chat", () => {
         timestamp: message.timestamp,
         error: message.error,
         token_usage: message.tokenUsage,
+        tool_calls: message.toolCalls,
         // 思考过程（含 Anthropic 思考块原文）一并入库：以前只存内存，重启就
         // 丢了思考，导致“重启后不再回传历史思考”成为默认行为
         thinking: message.thinking,
@@ -700,6 +705,7 @@ export const useChatStore = defineStore("chat", () => {
           videos: m.videos ?? [],
           thinking: m.thinking,
           thinking_blocks: m.thinkingBlocks,
+          tool_calls: m.toolCalls,
         }));
 
       // ============ 全局 System Prompt ============
@@ -725,6 +731,7 @@ export const useChatStore = defineStore("chat", () => {
             videos: [],
             thinking: undefined,
             thinking_blocks: undefined,
+            tool_calls: undefined,
           });
         }
       }

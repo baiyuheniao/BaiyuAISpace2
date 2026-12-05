@@ -350,6 +350,7 @@ fn main() {
             save_session_cmd,
             save_message_cmd,
             get_sessions_cmd,
+            get_session_cmd,
             delete_session_cmd,
             delete_message_cmd,
             export_text_file_cmd,
@@ -415,15 +416,6 @@ fn main() {
             commands::lmstudio::pull_lmstudio_model,
             commands::lmstudio::load_lmstudio_model,
             commands::lmstudio::unload_lmstudio_model,
-            // Docker 相关命令
-            commands::docker::check_docker_status,
-            commands::docker::list_docker_images,
-            commands::docker::list_docker_containers,
-            commands::docker::pull_docker_image,
-            commands::docker::start_docker_container,
-            commands::docker::stop_docker_container,
-            commands::docker::remove_docker_container,
-            commands::docker::get_docker_profiles_cmd,
             // Skill 相关命令
             commands::skills::save_skill,
             commands::skills::list_skills,
@@ -462,6 +454,7 @@ fn main() {
             scheduler::commands::schedule_list,
             scheduler::commands::schedule_delete,
             scheduler::commands::schedule_toggle,
+            scheduler::commands::schedule_test_script,
             // 日志相关命令
             copy_log_file,
             // 系统托盘相关命令
@@ -752,6 +745,16 @@ async fn get_sessions_cmd(
 ) -> Result<Vec<ChatSession>, String> {
     let db = db_state.0.lock().await;
     db.get_sessions().map_err(|e| commands::local_model::friendly_err("读取会话列表失败，请重试", e))
+}
+
+/// 读取单个会话（含图片/视频附件）。会话列表 `get_sessions_cmd` 不带附件内容。
+#[tauri::command]
+async fn get_session_cmd(
+    session_id: String,
+    db_state: tauri::State<'_, DbState>,
+) -> Result<Option<ChatSession>, String> {
+    let db = db_state.0.lock().await;
+    db.get_session(&session_id).map_err(|e| commands::local_model::friendly_err("读取会话失败，请重试", e))
 }
 
 #[tauri::command]

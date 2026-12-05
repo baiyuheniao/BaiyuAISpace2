@@ -4,6 +4,8 @@
 
 pub mod types;
 pub mod db;
+pub mod agent_tool;
+pub mod check;
 pub mod commands;
 
 pub use db::init_scheduler_tables;

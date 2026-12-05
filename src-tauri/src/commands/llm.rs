@@ -95,6 +95,8 @@ pub struct ChatMessage {
     pub thinking_blocks: Option<Vec<serde_json::Value>>,
     #[serde(default)]
     pub token_usage: Option<TokenUsage>,
+    #[serde(default)]
+    pub tool_calls: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1658,6 +1660,7 @@ pub async fn stream_message(
                     images: vec![],
                     videos: vec![],
                     token_usage: None,
+                    tool_calls: None,
                 });
             }
         }
@@ -3499,7 +3502,7 @@ fn append_memory_prompt(messages: &mut Vec<ChatMessage>, prompt: String) {
     if let Some(system) = messages.iter_mut().find(|m|m.role=="system") {
         system.content.push_str("\n\n"); system.content.push_str(&prompt);
     } else {
-        messages.insert(0, ChatMessage {id:Uuid::new_v4().to_string(),role:"system".into(),content:prompt,timestamp:0,error:None,images:vec![],videos:vec![],thinking:None,thinking_blocks:None,token_usage:None});
+        messages.insert(0, ChatMessage {id:Uuid::new_v4().to_string(),role:"system".into(),content:prompt,timestamp:0,error:None,images:vec![],videos:vec![],thinking:None,thinking_blocks:None,token_usage:None,tool_calls:None});
     }
 }
 
@@ -3555,6 +3558,7 @@ pub(crate) fn apply_context_compaction(
             thinking: None,
             thinking_blocks: None,
             token_usage: None,
+            tool_calls: None,
         });
     }
     messages
@@ -3783,7 +3787,7 @@ mod provider_tool_calling_tests {
     fn anthropic_request_body_carries_tools_in_anthropic_shape() {
         let messages = vec![ChatMessage {
             id: "1".into(), role: "user".into(), content: "hi".into(),
-            timestamp: 0, error: None, images: vec![], videos: vec![], thinking: None, thinking_blocks: None, token_usage: None,
+            timestamp: 0, error: None, images: vec![], videos: vec![], thinking: None, thinking_blocks: None, token_usage: None, tool_calls: None,
         }];
         let body = build_stream_request_body("anthropic", "claude-3-5-sonnet", &messages, &[sample_tool()], false, None, false);
         let tools = body["tools"].as_array().expect("tools should be an array");
@@ -3796,7 +3800,7 @@ mod provider_tool_calling_tests {
     fn msg(role: &str, content: &str) -> ChatMessage {
         ChatMessage {
             id: content.into(), role: role.into(), content: content.into(),
-            timestamp: 0, error: None, images: vec![], videos: vec![], thinking: None, thinking_blocks: None, token_usage: None,
+            timestamp: 0, error: None, images: vec![], videos: vec![], thinking: None, thinking_blocks: None, token_usage: None, tool_calls: None,
         }
     }
 
@@ -3840,7 +3844,7 @@ mod provider_tool_calling_tests {
     fn google_request_body_groups_tools_under_function_declarations() {
         let messages = vec![ChatMessage {
             id: "1".into(), role: "user".into(), content: "hi".into(),
-            timestamp: 0, error: None, images: vec![], videos: vec![], thinking: None, thinking_blocks: None, token_usage: None,
+            timestamp: 0, error: None, images: vec![], videos: vec![], thinking: None, thinking_blocks: None, token_usage: None, tool_calls: None,
         }];
         let body = build_stream_request_body("google", "gemini-1.5-pro", &messages, &[sample_tool()], false, None, false);
         let tools = body["tools"].as_array().expect("tools should be an array");
@@ -3922,7 +3926,7 @@ mod provider_tool_calling_tests {
     fn openai_shape_unaffected_by_provider_branching() {
         let messages = vec![ChatMessage {
             id: "1".into(), role: "user".into(), content: "hi".into(),
-            timestamp: 0, error: None, images: vec![], videos: vec![], thinking: None, thinking_blocks: None, token_usage: None,
+            timestamp: 0, error: None, images: vec![], videos: vec![], thinking: None, thinking_blocks: None, token_usage: None, tool_calls: None,
         }];
         let body = build_stream_request_body("openai", "gpt-4o", &messages, &[sample_tool()], false, None, false);
         let tools = body["tools"].as_array().expect("tools should be an array");
@@ -4270,7 +4274,7 @@ mod provider_tool_calling_tests {
     fn local_providers_get_reasoning_effort_none_only_when_thinking_disabled() {
         let messages = vec![ChatMessage {
             id: "1".into(), role: "user".into(), content: "hi".into(),
-            timestamp: 0, error: None, images: vec![], videos: vec![], thinking: None, thinking_blocks: None, token_usage: None,
+            timestamp: 0, error: None, images: vec![], videos: vec![], thinking: None, thinking_blocks: None, token_usage: None, tool_calls: None,
         }];
 
         // 本地服务 + 思考关闭：显式关思考（LM Studio 上 qwen3.5 这类默认思考
@@ -4419,6 +4423,7 @@ mod provider_tool_calling_tests {
             thinking: None,
             thinking_blocks: None,
             token_usage: None,
+            tool_calls: None,
         }
     }
 
@@ -4503,9 +4508,9 @@ mod provider_tool_calling_tests {
     #[test]
     fn build_native_messages_matches_provider_shapes() {
         let messages = vec![
-            ChatMessage { id: "0".into(), role: "system".into(), content: "be nice".into(), timestamp: 0, error: None, images: vec![], videos: vec![], thinking: None, thinking_blocks: None, token_usage: None },
-            ChatMessage { id: "1".into(), role: "user".into(), content: "hi".into(), timestamp: 0, error: None, images: vec![], videos: vec![], thinking: None, thinking_blocks: None, token_usage: None },
-            ChatMessage { id: "2".into(), role: "assistant".into(), content: "hello".into(), timestamp: 0, error: None, images: vec![], videos: vec![], thinking: None, thinking_blocks: None, token_usage: None },
+            ChatMessage { id: "0".into(), role: "system".into(), content: "be nice".into(), timestamp: 0, error: None, images: vec![], videos: vec![], thinking: None, thinking_blocks: None, token_usage: None, tool_calls: None },
+            ChatMessage { id: "1".into(), role: "user".into(), content: "hi".into(), timestamp: 0, error: None, images: vec![], videos: vec![], thinking: None, thinking_blocks: None, token_usage: None, tool_calls: None },
+            ChatMessage { id: "2".into(), role: "assistant".into(), content: "hello".into(), timestamp: 0, error: None, images: vec![], videos: vec![], thinking: None, thinking_blocks: None, token_usage: None, tool_calls: None },
         ];
 
         let anthropic = build_native_messages("anthropic", &messages, false);
@@ -4951,6 +4956,7 @@ mod provider_tool_calling_tests {
             thinking: None,
             thinking_blocks: None,
             token_usage: None,
+            tool_calls: None,
         }];
         for index in 1..=8 {
             messages.push(ChatMessage {
@@ -4964,6 +4970,7 @@ mod provider_tool_calling_tests {
                 thinking: None,
                 thinking_blocks: None,
                 token_usage: None,
+                tool_calls: None,
             });
         }
 

@@ -136,7 +136,6 @@
 - [x] **Ollama 全托管**：检测安装 / 一键下载安装（多镜像源）/ 服务启停 / 版本查看
 - [x] **模型管理**：在线搜索（含各尺寸 tag）、下载、删除本地模型
 - [x] **LM Studio**：连接状态检测、模型下载、加载 / 卸载
-- [x] **Docker 部署**：镜像 / 容器管理（拉取、启动、停止、删除），内置 Ollama、LocalAI（CPU/GPU）三个部署预设
 
 ### 其他
 
@@ -176,44 +175,6 @@ graph LR
 
 ***
 
-## 📦 用户数据存储
-
-所有数据都在本地，分四个位置（Windows 路径为例）：
-
-**1. 主数据库 `%APPDATA%\com.baiyu.aispace\app.db`**（SQLite，WAL 模式）
-
-路径由 Tauri identifier（`com.baiyu.aispace`）决定。一个库装全部结构化数据：
-
-| 数据 | 表 |
-| --- | --- |
-| 聊天会话 / 消息 / 上下文压缩 | `sessions`、`messages`、`context_compactions` |
-| MCP 服务器配置 | `mcp_servers`（api_key 只存占位符，真密钥在密钥链） |
-| Skill 定义 | `skills` |
-| Agent Team 工作组 | `workspaces`、`workspace_agents`、`workspace_messages`、`workspace_logs`、`workspace_pending_events`、`workspace_agent_tasks` |
-| 定时任务 | `schedules` |
-| RAG 知识库（含向量） | `knowledge_bases`、`documents`、`chunks`、`vectors`（向量以 f32 BLOB 直接存此库） |
-
-**2. 同目录（`%APPDATA%\com.baiyu.aispace\`）的其他数据**
-
-- `memdir/memory.sqlite`：记忆系统独立 SQLite 库（`memory_entries`、`memory_vectors`、`memory_audit` 等）
-- `window-preferences.json`：窗口位置 / 尺寸 / 启动模式
-- `skills/<skill_id>/resources/`：Skill 资源文件
-- WebView2 profile（含 localStorage）：界面设置与 API 配置元数据（主题、字体、各 API 配置的名称/Base URL/模型列表等；**apiKey 字段不落盘**，只存内存 + 密钥链）
-
-**3. 日志 `%APPDATA%\BaiyuAISpace2\logs\app_<日期>.log`**
-
-注意：日志目录名是 `BaiyuAISpace2`，与数据库目录 `com.baiyu.aispace` **不是同一个**，找日志别走错。
-
-**4. 系统密钥链**（Windows Credential Manager / macOS Keychain / Linux Secret Service）
-
-所有明文密钥只存这里，不进 SQLite、不进 localStorage：
-
-- LLM API 密钥：service `BaiyuAISpace`，条目 `api_keys_{provider}`
-- Embedding / Reranker 密钥：按配置 ID 存（如 `emb_{config_id}`）
-- MCP 服务器密钥：service `mcp_api_key`，条目 `{server_id}_api_key`
-
-***
-
 ## 💻 系统要求
 
 | 配置          | 要求                                         |
@@ -231,7 +192,7 @@ graph LR
 ### 1. 环境准备
 
 ```bash
-# 安装 Node.js 18+ 和 pnpm
+# 安装 Node.js 18+ 和 pnpm（npm也可以，看自己习惯，我喜欢pnpm。可以去看一下README后面，有放镜像的配置命令。）
 npm install -g pnpm
 
 # 安装 Rust
@@ -241,7 +202,7 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 ### 2. 克隆仓库
 
 ```bash
-git clone https://github.com/baiyuheniao/BaiyuAISpace.git
+git clone https://github.com/baiyuheniao/BaiyuAISpace2.git
 cd BaiyuAISpace2
 ```
 
@@ -292,10 +253,7 @@ BaiyuAISpace2/
 │   ├── components/
 │   │   ├── Layout.vue          # 侧边栏 + 主布局（序号编辑式导航）
 │   │   ├── ChatInput.vue       # 输入区（附件/文档/MCP/RAG/Skill/思考模式）
-│   │   ├── ChatMessage.vue     # 消息渲染（Markdown/Mermaid/HTML 预览）
-│   │   ├── ChatSidePanel.vue   # 对话侧栏（上下文/工具状态）
-│   │   ├── MemoryPanel.vue     # 记忆面板
-│   │   └── TokenCount.vue      # Token 计数显示
+│   │   └── ChatMessage.vue     # 消息渲染（Markdown/Mermaid/HTML 预览）
 │   ├── views/
 │   │   ├── ChatView.vue        # 对话页
 │   │   ├── AgentTeamView.vue   # Agent 工作组
@@ -303,8 +261,7 @@ BaiyuAISpace2/
 │   │   ├── SkillsView.vue      # Skill 管理 + 预设库
 │   │   ├── KnowledgeBaseView.vue # 知识库管理
 │   │   ├── MCPView.vue         # MCP 管理 + 预设库
-│   │   ├── LocalDeployView.vue # 本地部署（Ollama/LM Studio/Docker 三个 Tab）
-│   │   ├── MigrationCenterView.vue # 迁移中心（导入 Claude Code / Codex 的 MCP 与 Skill）
+│   │   ├── LocalDeployView.vue # 本地部署（Ollama/LM Studio 两个 Tab）
 │   │   ├── HistoryView.vue     # 历史记录
 │   │   └── SettingsView.vue    # 设置（LLM/Embedding/Reranker API 配置）
 │   ├── stores/
@@ -316,31 +273,22 @@ BaiyuAISpace2/
 │   │   ├── knowledgeBase.ts    # 知识库状态
 │   │   ├── mcp.ts              # MCP 状态
 │   │   ├── localModel.ts       # Ollama 状态
-│   │   ├── lmStudio.ts         # LM Studio 状态
-│   │   └── docker.ts           # Docker 状态
+│   │   └── lmStudio.ts         # LM Studio 状态
 │   ├── styles/                 # 黑白设计系统全局样式与变量
 │   └── router/index.ts
 ├── src-tauri/src/
 │   ├── main.rs                 # 入口：命令注册、DB 初始化、调度循环启动
-│   ├── db.rs                   # 主 SQLite（会话/消息/MCP/Skill 表）
-│   ├── memory.rs               # 记忆系统（memdir/memory.sqlite）
+│   ├── db.rs                   # 会话/消息 SQLite 存储
 │   ├── secure_storage.rs       # API 密钥系统密钥链存储
-│   ├── types.rs                # 共享类型定义
-│   ├── workspace_smoke_test.rs # Agent Team 冒烟测试
 │   ├── commands/
 │   │   ├── llm.rs              # LLM 流式调用（多 provider、思考模式、工具循环、Prompt Caching）
 │   │   ├── mcp.rs              # MCP 服务器管理与工具调用
 │   │   ├── skills.rs           # Skill 存储 + 资源文件
-│   │   ├── importer.rs         # 迁移中心后端（导入外部 Agent 配置）
-│   │   ├── file_tools.rs       # 文件访问工具
-│   │   ├── constants.rs        # 共享常量
 │   │   ├── local_model.rs      # Ollama 安装/服务/模型管理
 │   │   ├── lmstudio.rs         # LM Studio 集成
-│   │   ├── docker.rs           # Docker 镜像/容器管理
 │   │   └── app_update.rs       # 应用内自动更新检测
 │   ├── workspace/              # Agent Team 后端
-│   │   ├── commands.rs         # Tauri 命令 + Agent 循环
-│   │   ├── meeting.rs          # 圆桌会议逻辑
+│   │   ├── commands.rs         # Tauri 命令 + Agent 循环 + 会议逻辑
 │   │   ├── db.rs
 │   │   └── types.rs
 │   ├── scheduler/              # 定时任务后端
@@ -353,9 +301,7 @@ BaiyuAISpace2/
 │       ├── embedding.rs        # Embedding API 调用
 │       ├── retrieval.rs        # 混合检索（流式 top-k 堆）
 │       ├── reranker.rs         # Cohere 兼容精排
-│       ├── search_text.rs      # 关键词分词 / FTS
-│       ├── db.rs               # 向量存储
-│       └── types.rs
+│       └── db.rs               # 向量存储
 └── package.json
 ```
 
@@ -372,18 +318,18 @@ pnpm tauri build
 
 | 提供商                    | 国家/地区   | 代表模型                                                            | 特点                   |
 | ---------------------- | ------- | --------------------------------------------------------------- | -------------------- |
-| **OpenAI**             | 🇺🇸 美国 | gpt-4o, gpt-5                                             | 有条件而且不知道用啥就这个            |
-| **Anthropic**          | 🇺🇸 美国 | claude-sonnet-4-6, claude-opus-4.8                        | 长文本、代码能力强                   |
-| **Google**             | 🇺🇸 美国 | gemini-3.1-pro                                            | 多模态、上下文长                    |
-| **Azure OpenAI**       | 🇺🇸 美国 | gpt-4o, gpt-4                                             | 企业级、合规性好（OpenAI服务还是要翻） |
+| **OpenAI**             | 🇺🇸 美国 | gpt-4o, gpt-6 astra                                             | 有条件而且不知道用啥就这个            |
+| **Anthropic**          | 🇺🇸 美国 | claude-sonnet-5, claude-opus-5.5                        | 长文本、代码能力强                   |
+| **Google**             | 🇺🇸 美国 | gemini-4-pro                                            | 多模态、上下文长                    |
+| **Azure OpenAI**       | 🇺🇸 美国 | gpt-4o, gpt-6                                             | 企业级、合规性好（OpenAI服务还是要翻） |
 | **Mistral AI**         | 🇫🇷 法国 | mistral-medium-3.5                                        | 欧洲开源先锋               |
-| **Moonshot (Kimi)**    | 🇨🇳 中国 | kimi-k2.6                                                | 长文本，强中文场景，Agent 能力强        |
-| **智谱 AI (GLM)**        | 🇨🇳 中国 | glm-5.1                                                 | 中文通用能力强 尤其代码               |
-| **阿里 (通义)**            | 🇨🇳 中国 | qwen3.6 max，qwen                                      | 同参数性能更好，低成本，多模态不错     |
+| **Moonshot (Kimi)**    | 🇨🇳 中国 | kimi-k3                                                | 长文本，强中文场景，Agent 能力强        |
+| **智谱 AI (GLM)**        | 🇨🇳 中国 | glm-5.3                                                 | 中文通用能力强 尤其代码               |
+| **阿里 (通义)**            | 🇨🇳 中国 | qwen3.8 max，qwen                                      | 同参数性能更好，低成本，多模态不错     |
 | **百度 (文心)**            | 🇨🇳 中国 | ernie-4.0, ernie-4.0-turbo                            | 中文生态完善（似乎出场率不高？）        |
 | **字节 (豆包)**            | 🇨🇳 中国 | doubao-pro-256k, doubao-pro-32k                        | 性价比高，上手简单                  |
-| **DeepSeek**           | 🇨🇳 中国 | deepseek-V4, deepseek-r1                                | 价格便宜，编程和推理能力很强           |
-| **硅基流动 (SiliconFlow)** | 🇨🇳 中国 | Qwen2.5, DeepSeek-V3/R1                               | 多模型聚合，价格优惠                 |
+| **DeepSeek**           | 🇨🇳 中国 | deepseek-v4-pro, deepseek-v4-flash                                | 价格便宜，编程和推理能力很强           |
+| **硅基流动 (SiliconFlow)** | 🇨🇳 中国 | Qwen3.8, 等等一堆                               | 多模型聚合，价格优惠                 |
 | **MiniMax**            | 🇨🇳 中国 | abab6.5s                                                  | 多模态、语音合成、Agent能力不错      |
 | **零一万物 (Yi)**          | 🇨🇳 中国 | yi-large, yi-medium                                    | 开源+商用 我没怎么见         |
 | **本地（Ollama）**         | 🌐 本地   | Llama 3、Qwen3、Gemma 等                             | 完全离线，数据不出设备          |
@@ -391,7 +337,7 @@ pnpm tauri build
 | **OpenClaw（本地网关）**    | 🌐 本地   | 任意 OpenClaw 网关代理的模型                          | 需在 OpenClaw 侧手动开启 chatCompletions 端点并配置鉴权 token |
 | **自定义**                | 🌐 全球   | 任意 OpenAI 兼容接口                                   | 灵活配置 Base URL        |
 
-> 💡 各服务商模型更新频繁，完整列表请查看官方文档。设置中可直接输入模型名称添加新模型。
+> 💡 各服务商模型更新频繁，完整列表请查看官方文档。设置中可直接输入模型名称添加新模型。这里的示例中的模型名称不一定能直接添加到API配置里面。
 
 ***
 
