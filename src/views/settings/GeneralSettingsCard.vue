@@ -482,6 +482,16 @@ onBeforeUnmount(() => {
 
     <div class="general-setting-item">
       <div class="general-setting-text">
+        <span class="general-setting-label">回传历史思考内容</span>
+        <n-text depth="3" style="font-size: 12px;">
+          开启后，会将支持此功能的服务商所需的历史思考内容随对话一并发送；可能增加上下文用量。
+        </n-text>
+      </div>
+      <n-switch v-model:value="settings.includeThinkingHistory" />
+    </div>
+
+    <div class="general-setting-item">
+      <div class="general-setting-text">
         <span class="general-setting-label">最大工具调用轮数</span>
         <n-text depth="3" style="font-size: 12px;">
           普通 Chat 在一次回答中最多连续调用工具的轮数。达到上限后，模型会基于已获得的结果收尾并说明未完成项。

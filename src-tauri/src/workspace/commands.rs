@@ -7,7 +7,8 @@ use super::meeting::{self, MeetingCheckIn, MeetingConfig, MeetingHandle, Meeting
 use super::types::*;
 use crate::commands::llm::{
     append_text_reply, append_tool_round, build_native_messages, build_skill_context,
-    run_turn_with_cancel, ChatMessage, ImageAttachment, PendingToolCall, TurnOutcome,
+    run_turn_with_cancel, supports_thinking_passthrough, ChatMessage, ImageAttachment,
+    PendingToolCall, TurnOutcome, TurnResult, TurnThinking,
 };
 use crate::commands::mcp::{call_mcp_tool, get_all_mcp_tools, MCPTool};
 use crate::commands::file_tools::{self, FileAccessRule};
@@ -312,7 +313,7 @@ pub async fn workspace_send_user_message(
     if content.trim().is_empty() && images.is_empty() {
         return Err(WorkspaceError::InvalidConfig("消息内容不能为空".to_string()));
     }
-    send_workspace_message_impl(&app_handle, &workspace_id, "user", &to_agent_id, &content, images, true).await;
+    send_workspace_message_impl(&app_handle, &workspace_id, "user", &to_agent_id, &content, images, true, TurnThinking::default()).await;
 
     // Agent 后台循环只存在于内存中（见 `start_agent_loop`），应用重新启动后
     // 不会自动恢复。如果目标 Agent 的 handle 不存在，上面 `send_workspace_message`
@@ -684,7 +685,22 @@ pub async fn send_workspace_message(
     to_agent_id: &str,
     content: &str,
 ) {
-    send_workspace_message_impl(app_handle, workspace_id, from_agent_id, to_agent_id, content, vec![], true).await
+    send_workspace_message_impl(app_handle, workspace_id, from_agent_id, to_agent_id, content, vec![], true, TurnThinking::default()).await
+}
+
+/// 带思考的变体：Agent 发出的消息由哪一轮推理产出，就把那轮的思考一起落库。
+/// 不存下来的话，Agent 每次唤醒重建历史时就只剩消息正文，“历史思考回传”
+/// 在 Agent Team 里就等于没有历史可回传（Anthropic 还要求回传的思考块
+/// “完整且未修改”，丢掉再补回去反而会让后续块全部失效）。
+pub async fn send_workspace_message_with_thinking(
+    app_handle: &AppHandle,
+    workspace_id: &str,
+    from_agent_id: &str,
+    to_agent_id: &str,
+    content: &str,
+    thinking: &TurnThinking,
+) {
+    send_workspace_message_impl(app_handle, workspace_id, from_agent_id, to_agent_id, content, vec![], true, thinking.clone()).await
 }
 
 /// 静默变体：照常落库 + 发前端事件，但不唤醒任何 Agent。会议发言用它存档——
@@ -697,7 +713,7 @@ pub async fn send_workspace_message_silent(
     to_agent_id: &str,
     content: &str,
 ) {
-    send_workspace_message_impl(app_handle, workspace_id, from_agent_id, to_agent_id, content, vec![], false).await
+    send_workspace_message_impl(app_handle, workspace_id, from_agent_id, to_agent_id, content, vec![], false, TurnThinking::default()).await
 }
 
 async fn send_workspace_message_impl(
@@ -708,6 +724,7 @@ async fn send_workspace_message_impl(
     content: &str,
     images: Vec<ImageAttachment>,
     wake: bool,
+    thinking: TurnThinking,
 ) {
     log::info!(
         "[workspace] 消息路由: {} → {} | {}...",
@@ -722,6 +739,10 @@ async fn send_workspace_message_impl(
         to_agent_id: to_agent_id.to_string(),
         content: content.to_string(),
         images,
+        // 这条消息由哪一轮推理产出，就把那轮的思考一起存下来（见 thinking 的
+        // 语义说明）；用户直接发的消息没有思考，走默认值
+        thinking: thinking.text.clone(),
+        thinking_blocks: if thinking.blocks.is_empty() { None } else { Some(thinking.blocks.clone()) },
         created_at: Utc::now().timestamp_millis(),
     };
 
@@ -998,6 +1019,7 @@ async fn spawn_agent_internal(
             scratchpad: String::new(),
             require_tool_approval: request.require_tool_approval,
             enable_thinking: request.enable_thinking,
+            include_thinking_history: request.include_thinking_history,
             max_tool_rounds: request.max_tool_rounds.max(1),
             history_limit: request.history_limit.max(1),
             max_tokens: request.max_tokens.map(|v| v.max(1)),
@@ -1382,7 +1404,10 @@ async fn process_agent_wake(
         }
         for message in chat_history.iter().filter(|m|m.role=="system") { system_prompt.push_str("\n\n"); system_prompt.push_str(&message.content); }
     }
-    let mut native_messages = build_native_messages(&agent.provider, &chat_history);
+    // 这个 Agent 的思考到底要不要回传：开关 + 服务商支持，两个条件都满足才算。
+    // 关着时思考照样落库（开关随时可以再打开），只是不进请求。
+    let pass_thinking = agent.include_thinking_history && supports_thinking_passthrough(&agent.provider);
+    let mut native_messages = build_native_messages(&agent.provider, &chat_history, pass_thinking);
     let mut tools = workspace_tool_defs(&workspace, &agent);
     if memory_state.settings().enabled { tools.extend(crate::memory::tool_defs()); }
     {
@@ -1444,10 +1469,12 @@ async fn process_agent_wake(
                     error: None,
                     images: vec![],
                     videos: vec![],
+                    thinking: None,
+                    thinking_blocks: None,
                     token_usage: None,
                     tool_calls: None,
                 };
-                native_messages.extend(build_native_messages(&agent.provider, std::slice::from_ref(&rescue_hint)));
+                native_messages.extend(build_native_messages(&agent.provider, std::slice::from_ref(&rescue_hint), false));
 
                 let rescue_outcome = run_turn_with_cancel(
                     &agent.provider,
@@ -1460,15 +1487,17 @@ async fn process_agent_wake(
                     agent.max_tokens.map(|v| v.max(1) as u32),
                     agent.enable_thinking,
                     false,
+                    pass_thinking,
                     Some(cancel),
                 )
                 .await
                 .map_err(|e| WorkspaceError::LlmError(e.to_string()))?;
 
+                let TurnResult { outcome: rescue_outcome, thinking: rescue_thinking } = rescue_outcome;
                 match rescue_outcome {
                     TurnOutcome::Text(text) if !text.trim().is_empty() => {
-                        append_text_reply(&agent.provider, &mut native_messages, &text);
-                        send_workspace_message(app_handle, workspace_id, agent_id, "user", &text).await;
+                        append_text_reply(&agent.provider, &mut native_messages, &text, Some(&rescue_thinking), pass_thinking);
+                        send_workspace_message_with_thinking(app_handle, workspace_id, agent_id, "user", &text, &rescue_thinking).await;
                         produced_final_text = true;
                         break 'main;
                     }
@@ -1486,7 +1515,7 @@ async fn process_agent_wake(
                                 format!("调用工具 {} 参数: {}", call.name, call.arguments),
                             )
                             .await;
-                            let result = dispatch_tool_call(app_handle, &workspace, &agent, call, cancel).await;
+                            let result = dispatch_tool_call(app_handle, &workspace, &agent, call, cancel, &rescue_thinking).await;
                             results.push(result);
                         }
                         for (call, result) in calls.iter().zip(results.iter()) {
@@ -1500,7 +1529,7 @@ async fn process_agent_wake(
                                 }
                             }
                         }
-                        append_tool_round(&agent.provider, &mut native_messages, &calls, &results);
+                        append_tool_round(&agent.provider, &mut native_messages, &calls, &results, raw_blocks_to_replay(&rescue_thinking, pass_thinking));
                         // 求救轮不占普通工具轮配额，直接回到循环顶部：获批了
                         // max_tool_rounds 已提高，会正常进入下一轮；没获批则
                         // 上限不变，下一次判断仍会成立，落入强制收尾轮兜底
@@ -1526,10 +1555,12 @@ async fn process_agent_wake(
             agent.max_tokens.map(|v| v.max(1) as u32),
             agent.enable_thinking,
             false,
+            pass_thinking,
             Some(cancel),
         )
         .await
         .map_err(|e| WorkspaceError::LlmError(e.to_string()))?;
+        let TurnResult { outcome, thinking: round_thinking } = outcome;
 
         match outcome {
             TurnOutcome::Text(text) => {
@@ -1549,8 +1580,8 @@ async fn process_agent_wake(
                     "[workspace] Agent「{}」产出最终回复 ({} 字符)",
                     agent.name, text.len()
                 );
-                append_text_reply(&agent.provider, &mut native_messages, &text);
-                send_workspace_message(app_handle, workspace_id, agent_id, "user", &text).await;
+                append_text_reply(&agent.provider, &mut native_messages, &text, Some(&round_thinking), pass_thinking);
+                send_workspace_message_with_thinking(app_handle, workspace_id, agent_id, "user", &text, &round_thinking).await;
                 produced_final_text = true;
                 break;
             }
@@ -1570,7 +1601,7 @@ async fn process_agent_wake(
                         if call.name.starts_with("memory_") {format!("调用记忆工具 {}（正文不写入工具审计）",call.name)} else {format!("调用工具 {} 参数: {}", call.name, call.arguments)},
                     )
                     .await;
-                    let result = dispatch_tool_call(app_handle, &workspace, &agent, call, cancel).await;
+                    let result = dispatch_tool_call(app_handle, &workspace, &agent, call, cancel, &round_thinking).await;
                     log::debug!(
                         "[workspace] 工具 {} 返回: {}",
                         call.name,
@@ -1611,7 +1642,7 @@ async fn process_agent_wake(
                 if !exempt_round {
                     counted_rounds += 1;
                 }
-                append_tool_round(&agent.provider, &mut native_messages, &calls, &results);
+                append_tool_round(&agent.provider, &mut native_messages, &calls, &results, raw_blocks_to_replay(&round_thinking, pass_thinking));
 
                 // 配额将尽提醒：模型自己感知不到还剩几轮，没有这个提示，
                 // workspace_request_more_rounds 工具就永远不会在最需要的时刻
@@ -1633,10 +1664,12 @@ async fn process_agent_wake(
                         error: None,
                         images: vec![],
                         videos: vec![],
+                        thinking: None,
+                        thinking_blocks: None,
                         token_usage: None,
                         tool_calls: None,
                     };
-                    native_messages.extend(build_native_messages(&agent.provider, std::slice::from_ref(&warn)));
+                    native_messages.extend(build_native_messages(&agent.provider, std::slice::from_ref(&warn), false));
                 }
             }
         }
@@ -1663,10 +1696,12 @@ async fn process_agent_wake(
             error: None,
             images: vec![],
             videos: vec![],
+            thinking: None,
+            thinking_blocks: None,
             token_usage: None,
             tool_calls: None,
         };
-        native_messages.extend(build_native_messages(&agent.provider, std::slice::from_ref(&nudge)));
+        native_messages.extend(build_native_messages(&agent.provider, std::slice::from_ref(&nudge), false));
 
         let finalization = run_turn_with_cancel(
             &agent.provider,
@@ -1679,20 +1714,21 @@ async fn process_agent_wake(
             agent.max_tokens.map(|v| v.max(1) as u32),
             agent.enable_thinking,
             false,
+            pass_thinking,
             Some(cancel),
         )
         .await
         .map_err(|e| e.to_string());
 
         match require_forced_final_text(finalization) {
-            Ok(text) => {
+            Ok((text, thinking)) => {
                 log::info!(
                     "[workspace] Agent「{}」强制收尾轮产出回复 ({} 字符)",
                     agent.name,
                     text.len()
                 );
-                append_text_reply(&agent.provider, &mut native_messages, &text);
-                send_workspace_message(app_handle, workspace_id, agent_id, "user", &text).await;
+                append_text_reply(&agent.provider, &mut native_messages, &text, Some(&thinking), pass_thinking);
+                send_workspace_message_with_thinking(app_handle, workspace_id, agent_id, "user", &text, &thinking).await;
             }
             Err(error) => {
                 log::warn!("[workspace] Agent「{}」强制收尾失败: {}", agent.name, error);
@@ -1758,13 +1794,26 @@ async fn process_agent_wake(
     Ok(())
 }
 
+/// 本轮工具轮回放时要不要带上模型原始 content 块（含思考块）：只有开关打开、
+/// 服务商支持、且确实拿到了原始块时才带。关着时必须传 None——否则即使关掉了
+/// 开关，思考块仍会随工具轮发出去，开关就成了摆设。
+fn raw_blocks_to_replay<'a>(
+    thinking: &'a TurnThinking,
+    pass_thinking: bool,
+) -> Option<&'a [serde_json::Value]> {
+    if !pass_thinking {
+        return None;
+    }
+    thinking.raw_blocks.as_deref().filter(|blocks| !blocks.is_empty())
+}
+
 /// 强制收尾轮必须产出非空文字。请求失败、空文字或（未提供 tools 时仍然）
 /// 返回工具调用都属于真实失败，不能让上层把本次唤醒误记为成功。
-fn require_forced_final_text(outcome: Result<TurnOutcome, String>) -> Result<String, String> {
+fn require_forced_final_text(outcome: Result<TurnResult, String>) -> Result<(String, TurnThinking), String> {
     match outcome {
-        Ok(TurnOutcome::Text(text)) if !text.trim().is_empty() => Ok(text),
-        Ok(TurnOutcome::Text(_)) => Err("强制收尾轮未产出文字内容".to_string()),
-        Ok(TurnOutcome::ToolCalls(_)) => Err("强制收尾轮在未提供工具时仍返回工具调用".to_string()),
+        Ok(TurnResult { outcome: TurnOutcome::Text(text), thinking }) if !text.trim().is_empty() => Ok((text, thinking)),
+        Ok(TurnResult { outcome: TurnOutcome::Text(_), .. }) => Err("强制收尾轮未产出文字内容".to_string()),
+        Ok(TurnResult { outcome: TurnOutcome::ToolCalls(_), .. }) => Err("强制收尾轮在未提供工具时仍返回工具调用".to_string()),
         Err(error) => Err(format!("强制收尾轮请求失败: {}", error)),
     }
 }
@@ -1821,6 +1870,11 @@ async fn build_chat_history(app_handle: &AppHandle, workspace_id: &str, agent: &
                 // （build_native_messages 只对 user 角色构造多模态块）
                 images: m.images,
                 videos: vec![],
+                // 消息对应的思考一起回放：开关关着时它只是跟着历史走、不会
+                // 被发出去（build_native_messages 会按 include_thinking 过滤），
+                // 打开开关后上一轮的推理立刻就能接上
+                thinking: m.thinking,
+                thinking_blocks: m.thinking_blocks,
                 token_usage: None,
                 tool_calls: None,
             }
@@ -2177,6 +2231,9 @@ async fn dispatch_tool_call(
     agent: &WorkspaceAgent,
     call: &PendingToolCall,
     cancel: &CancellationToken,
+    // 产出这次工具调用的那一轮推理的思考：Agent 用 workspace_message 工具发的
+    // 消息要带上它，否则这条消息在历史里就没有思考可回传
+    round_thinking: &TurnThinking,
 ) -> serde_json::Value {
     if call.name.starts_with("memory_") {
         return crate::memory::execute(app_handle,&crate::memory::Context::agent(&workspace.id,&agent.id),&call.name,&call.arguments).await;
@@ -2241,7 +2298,7 @@ async fn dispatch_tool_call(
             if to_agent_id == agent.id {
                 return serde_json::json!({ "error": "不能给自己发消息，请使用 workspace_agent_list 查看其他 Agent 的 id" });
             }
-            send_workspace_message(app_handle, &workspace.id, &agent.id, &to_agent_id, &content).await;
+            send_workspace_message_with_thinking(app_handle, &workspace.id, &agent.id, &to_agent_id, &content, round_thinking).await;
             serde_json::json!({ "status": "sent", "to": to_agent_id })
         }
         "workspace_agent_list" => {
@@ -2304,6 +2361,7 @@ async fn dispatch_tool_call(
                 rag_rerank_top_n: None,
                 require_tool_approval: default_require_tool_approval(),
                 enable_thinking: false,
+                include_thinking_history: false,
                 max_tool_rounds: call
                     .arguments
                     .get("max_tool_rounds")
@@ -3324,24 +3382,50 @@ mod danger_classifier_tests {
 
 #[cfg(test)]
 mod forced_finalization_tests {
-    use super::require_forced_final_text;
-    use crate::commands::llm::{PendingToolCall, TurnOutcome};
+    use super::{raw_blocks_to_replay, require_forced_final_text};
+    use crate::commands::llm::{PendingToolCall, TurnOutcome, TurnResult, TurnThinking};
 
     #[test]
     fn accepts_non_empty_forced_final_text() {
-        let result = require_forced_final_text(Ok(TurnOutcome::Text("完成".to_string())));
-        assert_eq!(result.as_deref(), Ok("完成"));
+        let result = require_forced_final_text(Ok(TurnResult { outcome: TurnOutcome::Text("完成".to_string()), thinking: TurnThinking::default() }));
+        let (text, thinking) = result.expect("非空文字应该通过");
+        assert_eq!(text, "完成");
+        assert!(thinking.is_empty());
     }
 
     #[test]
     fn rejects_silent_or_invalid_forced_final_results() {
-        assert!(require_forced_final_text(Ok(TurnOutcome::Text("  ".to_string()))).is_err());
-        assert!(require_forced_final_text(Ok(TurnOutcome::ToolCalls(vec![PendingToolCall {
+        assert!(require_forced_final_text(Ok(TurnResult { outcome: TurnOutcome::Text("  ".to_string()), thinking: TurnThinking::default() })).is_err());
+        assert!(require_forced_final_text(Ok(TurnResult { outcome: TurnOutcome::ToolCalls(vec![PendingToolCall {
             id: "unexpected".to_string(),
             name: "unused".to_string(),
             arguments: serde_json::json!({}),
-        }])))
+        }]), thinking: TurnThinking::default() }))
         .is_err());
         assert!(require_forced_final_text(Err("timeout".to_string())).is_err());
+    }
+
+    #[test]
+    fn agent_tool_round_only_replays_raw_blocks_when_the_switch_is_on() {
+        // 开关关着时不能把模型原始 content 块（含思考块）回放回去：思考照常
+        // 落库，但不该进请求——否则开关就形同虚设。
+        let thinking = TurnThinking {
+            text: Some("想过".to_string()),
+            blocks: vec![serde_json::json!({"type": "thinking", "thinking": "想过", "signature": "s"})],
+            raw_blocks: Some(vec![
+                serde_json::json!({"type": "thinking", "thinking": "想过", "signature": "s"}),
+                serde_json::json!({"type": "tool_use", "id": "call_1", "name": "t", "input": {}}),
+            ]),
+        };
+        assert!(raw_blocks_to_replay(&thinking, true).is_some(), "开关开着才回放原始块");
+        assert!(raw_blocks_to_replay(&thinking, false).is_none(), "开关关着必须回放 None");
+
+        // 拿不到原始块（比如非 Anthropic 服务商）时也是 None
+        let no_raw = TurnThinking { raw_blocks: None, ..thinking.clone() };
+        assert!(raw_blocks_to_replay(&no_raw, true).is_none());
+
+        // 空数组等同于没有
+        let empty_raw = TurnThinking { raw_blocks: Some(vec![]), ..thinking };
+        assert!(raw_blocks_to_replay(&empty_raw, true).is_none());
     }
 }
