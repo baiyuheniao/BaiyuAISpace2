@@ -110,18 +110,6 @@
 - [x] **活动时间线**：消息 + 日志合并展示，`scheduled_trigger` 定时触发有专属条目
 - [x] **工具集**：`workspace_message` / `workspace_agent_list` / `workspace_asks` / `workspace_log` / `workspace_meeting`（人人可用）；`workspace_create_agent` / `workspace_approve_sleep` / `workspace_reject_sleep`（主 Agent 专属）；`workspace_sleep`（子 Agent 专属）
 
-### 记忆系统（Memory）
-
-- [x] **长期记忆**：跨会话记住用户偏好与事实，独立 SQLite 库（`memdir/memory.sqlite`）+ 向量索引
-- [x] **后台整理**：闲置时自动压缩、合并、遗忘旧记忆（dream 机制）
-- [x] **用户可控**：记忆面板查看 / 审阅 / 遗忘条目，可恢复快照，可整体开关
-
-### 迁移中心（Migration Center）
-
-- [x] **一键导入外部 Agent 配置**：自动探测 Claude Code（`~/.claude`）/ Codex（`~/.codex`）的 MCP 服务器与 Skill，预览后选择性导入
-- [x] **凭证不迁移**：环境变量值、请求头、密钥不会复制进来，避免敏感信息泄露
-- [x] **项目规则文件**：扫描并编辑项目级规则文件（如 CLAUDE.md / AGENTS.md），可直接转成 Skill
-
 ### 定时任务（Scheduler）
 
 - [x] **独立侧边栏模块**：与 RAG / MCP 并列，全局管理所有定时任务

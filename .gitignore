@@ -192,7 +192,6 @@ test_assets/
 
 # 独立官网工程暂不纳入桌面应用仓库
 website/
-website.zip
 
 # Tauri UI 驱动的本地运行状态
 .agents/skills/run-baiyuaispace2/driver.state.json

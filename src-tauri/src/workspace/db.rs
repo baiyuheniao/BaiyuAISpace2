@@ -201,14 +201,6 @@ pub fn init_workspace_tables(conn: &Connection) -> Result<(), rusqlite::Error> {
     if !agent_columns.contains(&"tool_whitelist".to_string()) {
         conn.execute("ALTER TABLE workspace_agents ADD COLUMN tool_whitelist TEXT NOT NULL DEFAULT '[]'", [])?;
     }
-    // 每个 Agent 自己决定要不要把历史思考回传给服务商（跟普通聊天页那个
-    // 全局开关分开：Agent 各用各的服务商/模型，有的支持有的不）
-    if !agent_columns.contains(&"include_thinking_history".to_string()) {
-        conn.execute(
-            "ALTER TABLE workspace_agents ADD COLUMN include_thinking_history INTEGER NOT NULL DEFAULT 0",
-            [],
-        )?;
-    }
 
     let message_columns: Vec<String> = conn
         .prepare("PRAGMA table_info(workspace_messages)")?
@@ -217,15 +209,6 @@ pub fn init_workspace_tables(conn: &Connection) -> Result<(), rusqlite::Error> {
         .collect();
     if !message_columns.contains(&"images".to_string()) {
         conn.execute("ALTER TABLE workspace_messages ADD COLUMN images TEXT NOT NULL DEFAULT '[]'", [])?;
-    }
-    // 思考内容随消息一起落库：Agent 每次唤醒的历史都是从这个表重建的，
-    // 不存下来就没有“历史思考”可回传。thinking 是 reasoning 文本，
-    // thinking_blocks 是 Anthropic 思考块原文（含 signature）的 JSON 数组。
-    if !message_columns.contains(&"thinking".to_string()) {
-        conn.execute("ALTER TABLE workspace_messages ADD COLUMN thinking TEXT", [])?;
-    }
-    if !message_columns.contains(&"thinking_blocks".to_string()) {
-        conn.execute("ALTER TABLE workspace_messages ADD COLUMN thinking_blocks TEXT", [])?;
     }
 
     log::info!("Workspace SQLite tables initialized");
@@ -350,7 +333,6 @@ fn row_to_agent(row: &rusqlite::Row) -> rusqlite::Result<WorkspaceAgent> {
         tool_whitelist: serde_json::from_str(&row.get::<_, String>(28)?).unwrap_or_default(),
         created_at: row.get(13)?,
         updated_at: row.get(14)?,
-        include_thinking_history: row.get::<_, i64>(32)? != 0,
     })
 }
 
@@ -358,8 +340,7 @@ const AGENT_SELECT_COLUMNS: &str = "id, workspace_id, name, role, provider, mode
      mcp_server_ids, knowledge_base_ids, active_skill_ids, status, system_prompt, created_at, updated_at, \
      rag_top_k, rag_retrieval_mode, scratchpad, deleted_at, \
      rag_reranker_config_id, rag_reranker_base_url, rag_reranker_model, rag_rerank_top_n, require_tool_approval, \
-     enable_thinking, max_tool_rounds, history_limit, max_tokens, tool_whitelist, file_access_mode, private_working_directory, isolation_mode, \
-     include_thinking_history";
+     enable_thinking, max_tool_rounds, history_limit, max_tokens, tool_whitelist, file_access_mode, private_working_directory, isolation_mode";
 
 pub fn insert_agent(conn: &Connection, agent: &WorkspaceAgent) -> Result<(), WorkspaceError> {
     conn.execute(
@@ -368,8 +349,8 @@ pub fn insert_agent(conn: &Connection, agent: &WorkspaceAgent) -> Result<(), Wor
           system_prompt, mcp_server_ids, knowledge_base_ids, active_skill_ids, status, created_at, updated_at,
           rag_top_k, rag_retrieval_mode, scratchpad, deleted_at,
           rag_reranker_config_id, rag_reranker_base_url, rag_reranker_model, rag_rerank_top_n, require_tool_approval,
-          enable_thinking, max_tool_rounds, history_limit, max_tokens, tool_whitelist, file_access_mode, private_working_directory, isolation_mode, include_thinking_history)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33)",
+          enable_thinking, max_tool_rounds, history_limit, max_tokens, tool_whitelist, file_access_mode, private_working_directory, isolation_mode)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32)",
         rusqlite::params![
             agent.id,
             agent.workspace_id,
@@ -403,7 +384,6 @@ pub fn insert_agent(conn: &Connection, agent: &WorkspaceAgent) -> Result<(), Wor
             agent.file_access_mode,
             agent.private_working_directory,
             agent.isolation_mode,
-            agent.include_thinking_history as i64,
         ],
     )?;
     Ok(())
@@ -466,8 +446,8 @@ pub fn update_agent(conn: &Connection, req: &UpdateAgentRequest) -> Result<(), W
          rag_reranker_config_id = ?12, rag_reranker_base_url = ?13, rag_reranker_model = ?14, rag_rerank_top_n = ?15, \
          require_tool_approval = ?16, enable_thinking = ?17, max_tool_rounds = ?18, history_limit = ?19, \
          max_tokens = ?20, tool_whitelist = ?21, file_access_mode = COALESCE(?22, file_access_mode), \
-         isolation_mode = COALESCE(?23, isolation_mode), include_thinking_history = ?24, updated_at = ?25 \
-         WHERE id = ?26 AND deleted_at IS NULL",
+         isolation_mode = COALESCE(?23, isolation_mode), updated_at = ?24 \
+         WHERE id = ?25 AND deleted_at IS NULL",
         rusqlite::params![
             req.name,
             req.provider,
@@ -492,7 +472,6 @@ pub fn update_agent(conn: &Connection, req: &UpdateAgentRequest) -> Result<(), W
             serde_json::to_string(&req.tool_whitelist).unwrap_or_else(|_| "[]".to_string()),
             req.file_access_mode,
             req.isolation_mode,
-            req.include_thinking_history as i64,
             chrono::Utc::now().timestamp_millis(),
             req.id,
         ],
@@ -614,18 +593,13 @@ fn row_to_message(row: &rusqlite::Row) -> rusqlite::Result<WorkspaceMessage> {
         content: row.get(4)?,
         created_at: row.get(5)?,
         images: serde_json::from_str(&row.get::<_, String>(6)?).unwrap_or_default(),
-        thinking: row.get::<_, Option<String>>(7)?.filter(|t| !t.is_empty()),
-        thinking_blocks: row
-            .get::<_, Option<String>>(8)?
-            .and_then(|json| serde_json::from_str(&json).ok())
-            .filter(|blocks: &Vec<serde_json::Value>| !blocks.is_empty()),
     })
 }
 
 pub fn insert_message(conn: &Connection, msg: &WorkspaceMessage) -> Result<(), WorkspaceError> {
     conn.execute(
-        "INSERT INTO workspace_messages (id, workspace_id, from_agent_id, to_agent_id, content, created_at, images, thinking, thinking_blocks)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        "INSERT INTO workspace_messages (id, workspace_id, from_agent_id, to_agent_id, content, created_at, images)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         rusqlite::params![
             msg.id,
             msg.workspace_id,
@@ -633,12 +607,7 @@ pub fn insert_message(conn: &Connection, msg: &WorkspaceMessage) -> Result<(), W
             msg.to_agent_id,
             msg.content,
             msg.created_at,
-            serde_json::to_string(&msg.images).unwrap_or_else(|_| "[]".to_string()),
-            msg.thinking,
-            msg.thinking_blocks
-                .as_ref()
-                .filter(|blocks| !blocks.is_empty())
-                .map(|blocks| serde_json::to_string(blocks).unwrap_or_else(|_| "[]".to_string())),
+            serde_json::to_string(&msg.images).unwrap_or_else(|_| "[]".to_string())
         ],
     )?;
     Ok(())
@@ -647,7 +616,7 @@ pub fn insert_message(conn: &Connection, msg: &WorkspaceMessage) -> Result<(), W
 /// 一个工作组的全部消息，最早的在前——供前端渲染完整时间线用。
 pub fn list_messages(conn: &Connection, workspace_id: &str, limit: i64) -> Result<Vec<WorkspaceMessage>, WorkspaceError> {
     let mut stmt = conn.prepare(
-        "SELECT id, workspace_id, from_agent_id, to_agent_id, content, created_at, images, thinking, thinking_blocks
+        "SELECT id, workspace_id, from_agent_id, to_agent_id, content, created_at, images
          FROM workspace_messages WHERE workspace_id = ?1 ORDER BY created_at DESC LIMIT ?2",
     )?;
     let rows = stmt.query_map(rusqlite::params![workspace_id, limit], row_to_message)?;
@@ -666,7 +635,7 @@ pub fn list_recent_messages_for_agent(
     limit: i64,
 ) -> Result<Vec<WorkspaceMessage>, WorkspaceError> {
     let mut stmt = conn.prepare(
-        "SELECT id, workspace_id, from_agent_id, to_agent_id, content, created_at, images, thinking, thinking_blocks
+        "SELECT id, workspace_id, from_agent_id, to_agent_id, content, created_at, images
          FROM workspace_messages
          WHERE workspace_id = ?1 AND (to_agent_id = ?2 OR to_agent_id = 'all' OR from_agent_id = ?2)
          ORDER BY created_at DESC LIMIT ?3",
@@ -818,7 +787,6 @@ mod tests {
             scratchpad: String::new(),
             require_tool_approval: true,
             enable_thinking: false,
-            include_thinking_history: false,
             // 刻意用非默认值，任何列错位/漏写都会让往返断言直接失败
             max_tool_rounds: 12,
             history_limit: 25,
@@ -929,8 +897,6 @@ mod tests {
                     content: content.to_string(),
                     created_at: i as i64,
                     images: vec![],
-                    thinking: None,
-                    thinking_blocks: None,
                 },
             )
             .unwrap();
@@ -953,7 +919,7 @@ mod tests {
         insert_agent(&conn, &agent).unwrap();
         insert_message(
             &conn,
-            &WorkspaceMessage { id: "m1".into(), workspace_id: "ws-1".into(), from_agent_id: "user".into(), to_agent_id: agent.id.clone(), content: "hi".into(), created_at: 0, images: vec![], thinking: None, thinking_blocks: None },
+            &WorkspaceMessage { id: "m1".into(), workspace_id: "ws-1".into(), from_agent_id: "user".into(), to_agent_id: agent.id.clone(), content: "hi".into(), created_at: 0, images: vec![] },
         )
         .unwrap();
         insert_log(
@@ -1025,7 +991,6 @@ mod tests {
                 rag_rerank_top_n: Some(3),
                 require_tool_approval: false,
                 enable_thinking: true,
-                include_thinking_history: true,
                 max_tool_rounds: 33,
                 history_limit: 60,
                 max_tokens: Some(9000),
@@ -1075,7 +1040,6 @@ mod tests {
                     rag_rerank_top_n: None,
                     require_tool_approval: true,
                     enable_thinking: false,
-            include_thinking_history: false,
                     max_tool_rounds: 20,
                     history_limit: 40,
                     max_tokens: None,
@@ -1086,54 +1050,6 @@ mod tests {
             ),
             Err(WorkspaceError::AgentNotFound(_))
         ));
-    }
-
-    #[test]
-    fn agent_message_thinking_round_trips_and_switch_persists() {
-        let conn = setup();
-        insert_workspace(
-            &conn,
-            &Workspace { id: "ws-1".into(), name: "WS".into(), description: "".into(), max_agents: 5, working_directory: None, created_at: 0, updated_at: 0 },
-        )
-        .unwrap();
-        // 开关落库：老行的默认值是 0（关），新写的能读到 true
-        let mut agent = sample_agent("ws-1", AgentRole::Sub, "A");
-        assert!(!agent.include_thinking_history, "默认关闭");
-        agent.include_thinking_history = true;
-        insert_agent(&conn, &agent).unwrap();
-        let fetched = get_agent(&conn, &agent.id).unwrap().unwrap();
-        assert!(fetched.include_thinking_history, "每个 Agent 的开关得存住");
-
-        // Agent 消息上的思考（文本 + Anthropic 原始块）可溯回：唤醒时
-        // build_chat_history 靠它把上一轮的推理带回模型
-        let mut message = WorkspaceMessage {
-            id: "m1".into(),
-            workspace_id: "ws-1".into(),
-            from_agent_id: agent.id.clone(),
-            to_agent_id: "user".into(),
-            content: "回复".into(),
-            images: vec![],
-            thinking: Some("先想一下".into()),
-            thinking_blocks: Some(vec![serde_json::json!({"type": "thinking", "thinking": "先想一下", "signature": "sig-x"})]),
-            created_at: 1,
-        };
-        insert_message(&conn, &message).unwrap();
-
-        let listed = list_recent_messages_for_agent(&conn, "ws-1", &agent.id, 10).unwrap();
-        let stored = listed.iter().find(|m| m.id == "m1").expect("消息应该能列出来");
-        assert_eq!(stored.thinking.as_deref(), Some("先想一下"));
-        let blocks = stored.thinking_blocks.as_ref().expect("思考块必须入库");
-        assert_eq!(blocks[0]["signature"], "sig-x", "签名要原样存回来");
-
-        // 空思考不入库成空数组——否则回放时会以为“有块要回传”
-        message.id = "m2".into();
-        message.thinking = Some(String::new());
-        message.thinking_blocks = Some(vec![]);
-        insert_message(&conn, &message).unwrap();
-        let listed = list_recent_messages_for_agent(&conn, "ws-1", &agent.id, 10).unwrap();
-        let blank = listed.iter().find(|m| m.id == "m2").expect("消息应该能列出来");
-        assert_eq!(blank.thinking, None);
-        assert_eq!(blank.thinking_blocks, None);
     }
 
     #[test]

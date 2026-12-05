@@ -142,7 +142,6 @@ const emptyAgentForm = (): CreateAgentRequest => ({
   ragRerankTopN: null,
   requireToolApproval: true,
   enableThinking: false,
-  includeThinkingHistory: false,
   maxToolRounds: 20,
   historyLimit: 40,
   maxTokens: null,
@@ -242,8 +241,6 @@ const openEditAgentModal = (agent: WorkspaceAgent) => {
     ragRerankTopN: agent.ragRerankTopN,
     requireToolApproval: agent.requireToolApproval,
     enableThinking: agent.enableThinking,
-    // 旧数据可能没有这个字段（迁移默认 0），兜底防 undefined
-    includeThinkingHistory: agent.includeThinkingHistory ?? false,
     // 旧数据可能没有这些字段（迁移有默认值），兜底防 undefined
     maxToolRounds: agent.maxToolRounds ?? 20,
     historyLimit: agent.historyLimit ?? 40,
@@ -1622,17 +1619,6 @@ onBeforeUnmount(() => {
             </n-text>
           </n-space>
         </n-form-item>
-        <n-form-item label="回传历史思考内容">
-          <n-space align="center">
-            <n-switch v-model:value="agentForm.includeThinkingHistory" />
-            <n-text
-              depth="3"
-              style="font-size: 12px"
-            >
-              把历史消息里的思考过程一并回传给服务商，让它接着上次的推理继续想；只对官方支持这种用法的服务商生效（Anthropic、Kimi、DeepSeek、阿里云 Qwen3.6+、智谱 GLM、本地/自定义网关）。默认关闭：会增加每轮请求的输入 token
-            </n-text>
-          </n-space>
-        </n-form-item>
         <n-form-item label="单次唤醒工具轮上限">
           <n-space align="center">
             <n-input-number
@@ -1860,17 +1846,6 @@ onBeforeUnmount(() => {
               style="font-size: 12px"
             >
               开启后模型会先深度思考再回复，更费时间和 token，复杂任务再开
-            </n-text>
-          </n-space>
-        </n-form-item>
-        <n-form-item label="回传历史思考内容">
-          <n-space align="center">
-            <n-switch v-model:value="editAgentForm.includeThinkingHistory" />
-            <n-text
-              depth="3"
-              style="font-size: 12px"
-            >
-              把历史消息里的思考过程一并回传给服务商，让它接着上次的推理继续想；只对官方支持这种用法的服务商生效（Anthropic、Kimi、DeepSeek、阿里云 Qwen3.6+、智谱 GLM、本地/自定义网关）。默认关闭：会增加每轮请求的输入 token
             </n-text>
           </n-space>
         </n-form-item>

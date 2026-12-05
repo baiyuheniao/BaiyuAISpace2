@@ -388,13 +388,6 @@ fn main() {
             commands::importer::read_project_rule_file,
             commands::importer::save_project_rule_file,
             commands::importer::import_project_rule_as_skill,
-            // 订阅连接：复用官方 CLI OAuth 凭证 + 查询订阅额度
-            commands::subscription::detect_subscription_sources,
-            commands::subscription::connect_subscription,
-            commands::subscription::save_subscription_token,
-            commands::subscription::get_subscription_statuses,
-            commands::subscription::disconnect_subscription,
-            commands::subscription::query_subscription_quota,
             // 本地模型相关命令
             commands::local_model::list_local_models,
             commands::local_model::pull_local_model,

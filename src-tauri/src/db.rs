@@ -245,8 +245,6 @@ impl Database {
                 timestamp INTEGER NOT NULL,
                 error TEXT,
                 token_usage TEXT,
-                thinking TEXT,
-                thinking_blocks TEXT,
                 FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
             )
             "#,
@@ -262,17 +260,6 @@ impl Database {
             self.conn.execute("ALTER TABLE messages ADD COLUMN token_usage TEXT", [])?;
         }
 
-        // 历史思考内容需在重启后保留，供用户选择回传给模型。
-        for column in ["thinking", "thinking_blocks"] {
-            let exists = self.conn.query_row(
-                &format!("SELECT 1 FROM pragma_table_info('messages') WHERE name = '{column}'"),
-                [],
-                |_| Ok(true),
-            ).unwrap_or(false);
-            if !exists {
-                self.conn.execute(&format!("ALTER TABLE messages ADD COLUMN {column} TEXT"), [])?;
-            }
-        }
         // 助手回复触发的工具调用记录（JSON 文本）。旧库没有这一列，按需补上；
         // 补列前已存在的消息该列为 NULL，读出来就是"没有工具调用记录"。
         let has_tool_calls = self.conn.query_row(
@@ -539,18 +526,15 @@ impl Database {
             .filter(|value| !value.is_null() && value.as_array().map_or(true, |items| !items.is_empty()))
             .map(serde_json::to_string)
             .transpose()?;
-        let thinking_blocks = message.thinking_blocks.as_ref().filter(|v| !v.is_empty()).map(serde_json::to_string).transpose()?;
         let attachments = self.store_message_attachments(message)?;
         self.conn.execute(
             r#"
-            INSERT INTO messages (id, session_id, role, content, timestamp, error, token_usage, thinking, thinking_blocks, tool_calls, attachments)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO messages (id, session_id, role, content, timestamp, error, token_usage, tool_calls, attachments)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 content = excluded.content,
                 error = excluded.error,
                 token_usage = excluded.token_usage,
-                thinking = excluded.thinking,
-                thinking_blocks = excluded.thinking_blocks,
                 tool_calls = excluded.tool_calls,
                 -- 这次保存没带附件（比如只是回写助手回复）时保留原有附件，不当作"清空"
                 attachments = COALESCE(excluded.attachments, messages.attachments)
@@ -563,8 +547,6 @@ impl Database {
                 message.timestamp,
                 message.error.as_deref().unwrap_or(""),
                 token_usage,
-                message.thinking.as_deref().filter(|v| !v.is_empty()),
-                thinking_blocks,
                 tool_calls,
                 attachments,
             ],
@@ -626,7 +608,7 @@ impl Database {
         
         let mut stmt = self.conn.prepare(
             r#"
-            SELECT id, role, content, timestamp, error, token_usage, thinking, thinking_blocks, tool_calls, attachments
+            SELECT id, role, content, timestamp, error, token_usage, tool_calls, attachments
             FROM messages
             WHERE session_id = ?
             ORDER BY timestamp ASC
@@ -636,10 +618,8 @@ impl Database {
         let rows = stmt.query_map([session_id], |row| {
             let error: Option<String> = row.get(4)?;
             let token_usage_json: Option<String> = row.get(5)?;
-            let thinking: Option<String> = row.get(6)?;
-            let thinking_blocks_json: Option<String> = row.get(7)?;
-            let tool_calls_json: Option<String> = row.get(8)?;
-            let attachments_json: Option<String> = row.get(9)?;
+            let tool_calls_json: Option<String> = row.get(6)?;
+            let attachments_json: Option<String> = row.get(7)?;
             let id: String = row.get(0)?;
             let (images, videos) = match attachments_json.as_deref() {
                 Some(manifest) if include_attachments => self.load_message_attachments(&id, manifest),
@@ -653,8 +633,6 @@ impl Database {
                 error: if error.as_deref() == Some("") { None } else { error },
                 images,
                 videos,
-                thinking: thinking.filter(|v| !v.is_empty()),
-                thinking_blocks: thinking_blocks_json.as_deref().and_then(|v| serde_json::from_str(v).ok()),
                 token_usage: token_usage_json.as_deref().and_then(|value| serde_json::from_str(value).ok()),
                 tool_calls: tool_calls_json.as_deref().and_then(|value| serde_json::from_str(value).ok()),
             })
@@ -986,8 +964,6 @@ mod tests {
             images: vec![],
             videos: vec![],
             token_usage: None,
-            thinking: Some("先算一下".into()),
-            thinking_blocks: Some(vec![serde_json::json!({"type":"thinking","thinking":"先算一下","signature":"sig-abc"})]),
             tool_calls,
         }
     }
@@ -1010,10 +986,6 @@ mod tests {
         let messages = db.get_messages("s1").unwrap();
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].tool_calls, Some(sample_tool_calls()), "工具调用记录必须原样取回，包括 contentOffset");
-        assert_eq!(messages[0].thinking.as_deref(), Some("先算一下"));
-        assert_eq!(messages[0].thinking_blocks.as_ref().unwrap()[0]["signature"], "sig-abc");
-        assert_eq!(messages[0].thinking.as_deref(), Some("先算一下"));
-        assert_eq!(messages[0].thinking_blocks.as_ref().unwrap()[0]["signature"], "sig-abc");
     }
 
     #[test]
@@ -1107,8 +1079,6 @@ mod tests {
             ],
             videos: vec![VideoAttachment { data: "AAAAGGZ0eXA=".into(), media_type: "video/mp4".into() }],
             token_usage: None,
-            thinking: None,
-            thinking_blocks: None,
             tool_calls: None,
         }
     }

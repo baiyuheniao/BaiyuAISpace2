@@ -18,7 +18,6 @@ import EmbeddingConfigCard from "./settings/EmbeddingConfigCard.vue";
 import RerankerConfigCard from "./settings/RerankerConfigCard.vue";
 import GeneralSettingsCard from "./settings/GeneralSettingsCard.vue";
 import AboutCard from "./settings/AboutCard.vue";
-import SubscriptionCard from "./settings/SubscriptionCard.vue";
 </script>
 
 <template>
@@ -42,7 +41,6 @@ import SubscriptionCard from "./settings/SubscriptionCard.vue";
         <EmbeddingConfigCard />
         <RerankerConfigCard />
         <GeneralSettingsCard />
-        <SubscriptionCard />
         <AboutCard />
 
         <!-- 页脚 -->

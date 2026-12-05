@@ -187,13 +187,7 @@ pub struct WorkspaceAgent {
     /// 所有任务都需要，用户按 Agent 自行选择打开。
     #[serde(default)]
     pub enable_thinking: bool,
-    /// 是否把这个 Agent 历史消息里的思考（reasoning 文本 + Anthropic 思考块原文）
-    /// 一并回传给服务商。与普通聊天页那个全局设置分开：每个 Agent 可能用不同
-    /// 的服务商/模型，支持情况不一样。默认关闭——会直接把每轮的输入 token
-    /// 抬高，而且只有官方支持这种用法的服务商（见 llm.rs 的
-    /// supports_thinking_passthrough）才真的会回传。
-    #[serde(default)]
-    pub include_thinking_history: bool,
+    /// 单次唤醒允许的最大工具调用轮数（会议签到轮不计入）。原为写死的
     /// 常量 8，现按 Agent 可配，默认 20；配额烧完仍有无工具强制收尾轮兜底。
     #[serde(default = "default_max_tool_rounds")]
     pub max_tool_rounds: i32,
@@ -257,13 +251,6 @@ pub struct WorkspaceMessage {
     /// Agent 唤醒回放时会把它们送进支持视觉的模型。
     #[serde(default)]
     pub images: Vec<crate::commands::llm::ImageAttachment>,
-    /// 产出这条消息的那一轮推理的思考文本（reasoning）。入库是为了跨唤醒/
-    /// 跨重启仍能把思考回传给服务商；开关关着时它也照样存，只是不回传。
-    #[serde(default)]
-    pub thinking: Option<String>,
-    /// Anthropic 思考块原文（含 signature），原样存原样回传。
-    #[serde(default)]
-    pub thinking_blocks: Option<Vec<serde_json::Value>>,
     pub created_at: i64,
 }
 
@@ -327,8 +314,6 @@ pub struct CreateAgentRequest {
     pub require_tool_approval: bool,
     #[serde(default)]
     pub enable_thinking: bool,
-    #[serde(default)]
-    pub include_thinking_history: bool,
     #[serde(default = "default_max_tool_rounds")]
     pub max_tool_rounds: i32,
     #[serde(default = "default_history_limit")]
@@ -389,8 +374,6 @@ pub struct UpdateAgentRequest {
     pub require_tool_approval: bool,
     #[serde(default)]
     pub enable_thinking: bool,
-    #[serde(default)]
-    pub include_thinking_history: bool,
     #[serde(default = "default_max_tool_rounds")]
     pub max_tool_rounds: i32,
     #[serde(default = "default_history_limit")]

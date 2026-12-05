@@ -413,13 +413,6 @@ onBeforeUnmount(() => {
 
     <div class="general-setting-item">
       <div class="general-setting-text">
-        <span class="general-setting-label">回传历史思考内容</span>
-        <n-text depth="3" style="font-size: 12px;">对支持该功能的服务商回传已保存的思考内容；默认关闭。</n-text>
-      </div>
-      <n-switch v-model:value="settings.includeThinkingHistory" />
-    </div>
-    <div class="general-setting-item">
-      <div class="general-setting-text">
         <span class="general-setting-label">内置文件工具限制</span>
         <n-text depth="3" style="font-size: 12px;">控制单次读取、目录列表和搜索的返回量；超出上限时工具会明确提示。</n-text>
       </div>

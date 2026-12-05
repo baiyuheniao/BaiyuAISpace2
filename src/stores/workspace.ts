@@ -121,9 +121,6 @@ export interface WorkspaceAgent {
   requireToolApproval: boolean;
   /** 是否为这个 Agent 的请求带上思考/推理参数，默认关闭（增加延迟和 token 消耗）。 */
   enableThinking: boolean;
-  /** 是否把历史里的思考内容（reasoning 文本 + Anthropic 思考块）回传给服务商，
-   *  默认关闭；只有官方支持这种用法的服务商才真的会回传。 */
-  includeThinkingHistory: boolean;
   /** 单次唤醒允许的最大工具调用轮数（会议签到轮不计入），默认 20；
    *  配额烧完后仍会走无工具强制收尾轮兜底。 */
   maxToolRounds: number;
@@ -158,7 +155,6 @@ export interface UpdateAgentRequest {
   ragRerankTopN: number | null;
   requireToolApproval: boolean;
   enableThinking: boolean;
-  includeThinkingHistory: boolean;
   maxToolRounds: number;
   historyLimit: number;
   maxTokens: number | null;
@@ -184,10 +180,6 @@ export interface WorkspaceMessage {
   content: string;
   /** 图片附件（base64，不含 data URL 前缀）；目前只有用户消息会带 */
   images?: { data: string; mediaType: string }[];
-  /** 产出这条消息的那一轮推理的思考文本（reasoning），入库但不直接展示 */
-  thinking?: string | null;
-  /** Anthropic 思考块原文（含 signature），原样回传用 */
-  thinkingBlocks?: unknown[] | null;
   createdAt: number;
 }
 
@@ -220,7 +212,6 @@ export interface CreateAgentRequest {
   ragRerankTopN?: number | null;
   requireToolApproval?: boolean;
   enableThinking?: boolean;
-  includeThinkingHistory?: boolean;
   maxToolRounds?: number;
   historyLimit?: number;
   maxTokens?: number | null;
