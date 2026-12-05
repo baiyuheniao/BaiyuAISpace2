@@ -80,6 +80,19 @@ pub struct ChatMessage {
     /// 视频附件 (仅 Gemini provider 有效, 其他 provider 忽略)
     #[serde(default)]
     pub videos: Vec<VideoAttachment>,
+    /// 思考过程（思考型模型流式返回的 reasoning 增量累积，仅 assistant 消息）。
+    /// 默认不入库、只随请求从前端内存传入；开启「回传历史思考内容」后，
+    /// 对支持的服务商会在后续请求里把它回传给模型（Preserved Thinking）。
+    #[serde(default)]
+    pub thinking: Option<String>,
+    /// Anthropic 思考块的原文（thinking / redacted_thinking，含 signature），
+    /// 顺序与模型返回时一致，回传时逐块原样送回。Anthropic 要求回传的思考块
+    /// 「完整且未修改」，缺 signature、被重排、或被中间截断都会被判为非法；
+    /// 所以这里存的是原始 JSON 而不是从 `thinking` 文本重新拼出来的块。
+    /// 同上：仅内存态，重启后历史消息没有它，于是整段不回传——这是 Anthropic
+    /// 明确允许的（可以整段省略历史思考块，只是模型拿不到之前的推理）。
+    #[serde(default)]
+    pub thinking_blocks: Option<Vec<serde_json::Value>>,
     #[serde(default)]
     pub token_usage: Option<TokenUsage>,
     /// 本条助手回复触发的工具调用记录（前端 `ToolCallInfo[]` 的 JSON）。后端
@@ -156,6 +169,10 @@ pub struct SendMessageRequest {
     /// 是否启用思考模式 (Extended Thinking)
     #[serde(default)]
     pub enable_thinking: bool,
+    /// 是否把历史 assistant 消息的思考内容回传给模型（设置页开关，默认关）。
+    /// 只对官方支持思考回传的服务商生效（见 supports_thinking_passthrough）。
+    #[serde(default)]
+    pub include_thinking_history: bool,
     /// 最大输出 token 数（None 时使用默认值: 普通模式 4096, 思考模式 16000）
     #[serde(default)]
     pub max_tokens: Option<u32>,
@@ -246,6 +263,13 @@ pub struct StreamChunk {
     pub is_thinking: bool,
     /// 是否完成
     pub done: bool,
+    /// 一个已经收齐的 Anthropic 思考块原文（thinking / redacted_thinking，含
+    /// signature），在 content_block_stop 时整块发出。`content` 里是该块的思考
+    /// 文本增量（用于展示），这里带的是可以原样回传给 Anthropic 的完整块——
+    /// 两者缺一不可：Anthropic 要求回传的思考块完整未修改，光有文本没有
+    /// signature 会被判为非法块。非 Anthropic 服务商恒为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_block: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Serialize)]
@@ -392,7 +416,163 @@ pub fn supports_thinking(provider: String) -> bool {
     )
 }
 
-fn build_stream_request_body(provider: &str, model: &str, messages: &[ChatMessage], tools: &[MCPTool], enable_thinking: bool, max_tokens: Option<u32>) -> serde_json::Value {
+/// 官方文档确认支持「历史思考内容回传」（Preserved Thinking）的服务商名单。
+/// 核对依据（2026-09）：
+/// - anthropic：文档已核对，完整规则见 docs/api-manuals/anthropic.md 的
+///   「思考块回传」一节。要点：块必须「完整且未修改」地带 signature 回传，
+///   同一个工具调用轮次内思考块是必须回传的，而跨轮可以整段省略；
+///   系统提示词 / tools / 它之前的 messages 一旦变化，块会失效。
+/// - moonshot：kimi-k2.7-code / kimi-k3 强制保留（must），kimi-k2.6 用
+///   `thinking.keep: "all"` 开启；历史 assistant 消息原样携带 reasoning_content；
+/// - deepseek：请求带 tools 时 reasoning_content 必须完整回传（否则 400），
+///   不带 tools 时会被忽略；
+/// - aliyun：Qwen3.6+ 用 `preserve_thinking: true` 读取历史 reasoning_content；
+/// - zhipu：`thinking.clear_thinking: false` 开启保留式思考，历史 reasoning_content
+///   需原样回传（交错思考 + 工具时强制）；
+/// - local / custom / openclaw：自托管服务，额外字段会被透传或静默忽略。
+/// 明确不支持的不在此列（如 DeepSeek 以外的多数 OpenAI 兼容实现、Mistral
+/// 会拒收未知字段、Google/OpenAI/Azure 无此概念）——对这些服务商即使开关
+/// 打开也不会回传。
+pub(crate) fn supports_thinking_passthrough(provider: &str) -> bool {
+    matches!(
+        provider,
+        "anthropic" | "moonshot" | "deepseek" | "aliyun" | "zhipu" | "local" | "custom" | "openclaw"
+    )
+}
+
+/// Anthropic 的「思考块绑定」beta 头：`thinking.block_binding` 字段只有在
+/// 请求带上这个 beta 值时才会被接受，否则会被当成未知字段直接 400（官方文档
+/// 明确说明）。所以两者要么一起发，要么一起不发。
+const ANTHROPIC_THINKING_BINDING_BETA: &str = "thinking-binding-controls-2026-08-01";
+
+/// 开启思考块回传时，给 Anthropic 的请求头补上对应的 beta 值。
+fn apply_anthropic_thinking_beta(
+    provider: &str,
+    headers: &mut reqwest::header::HeaderMap,
+    pass_thinking: bool,
+) {
+    if provider != "anthropic" || !pass_thinking {
+        return;
+    }
+    if let Ok(value) = ANTHROPIC_THINKING_BINDING_BETA.parse() {
+        headers.insert("anthropic-beta", value);
+    }
+}
+
+/// Anthropic 的思考配置。4.6 以上（Opus 4.6/4.7/4.8、Fable 5……）走新的
+/// adaptive thinking；更早的 Claude 3.x / 4.5 系列仍然用 enabled+budget_tokens，
+/// 而且在 4.7+ 上送 budget_tokens 会被 400 拒掉，所以两边不能混。
+///
+/// 开了思考块回传时额外挂上 block_binding：我们的 system 提示词（每轮注入的
+/// 记忆召回内容）和 tools（按会话激活的 Skill 工具）都可能逐轮变化，一旦
+/// 「块之前的内容」变了，Anthropic 默认会直接 400 拒掉整个请求；显式要求它
+/// 丢弃失效的块而不是报错，让前缀漂移退化成“这轮拿不到旧推理”，而不是整个
+/// 请求失败。
+fn anthropic_thinking_config(model: &str, pass_thinking: bool) -> serde_json::Value {
+    let is_legacy_thinking = model.contains("claude-3")
+        || model.contains("4-5")
+        || model.contains("4.5");
+    let mut config = if is_legacy_thinking {
+        serde_json::json!({ "type": "enabled", "budget_tokens": 8000 })
+    } else {
+        serde_json::json!({ "type": "adaptive" })
+    };
+    if pass_thinking {
+        config["block_binding"] =
+            serde_json::json!({ "prefix_mismatch_behavior": "drop_block" });
+    }
+    config
+}
+
+/// Anthropic 一轮工具调用的助手消息内容块：本轮思考块（只在第一轮带）+ tool_use 块。
+///
+/// 为什么只在第一轮带：思考块是「助手消息开头那段推理」，它属于本轮的*第一条*
+/// 助手消息；在后续轮次里重复带上同一段块，等于把块序列重排/重复，Anthropic
+/// 会直接判为非法。
+fn anthropic_tool_round_assistant_blocks(
+    tool_calls: &[ToolCall],
+    turn_thinking_blocks: &[serde_json::Value],
+    pass_thinking: bool,
+    is_first_round: bool,
+) -> Vec<serde_json::Value> {
+    let mut blocks: Vec<serde_json::Value> = Vec::new();
+    if pass_thinking && is_first_round {
+        for block in turn_thinking_blocks {
+            if matches!(
+                block.get("type").and_then(|t| t.as_str()),
+                Some("thinking") | Some("redacted_thinking")
+            ) {
+                blocks.push(block.clone());
+            }
+        }
+    }
+    blocks.extend(tool_calls.iter().map(|tc| {
+        serde_json::json!({
+            "type": "tool_use",
+            "id": tc.id,
+            "name": tc.function.name,
+            "input": serde_json::from_str::<serde_json::Value>(&tc.function.arguments)
+                .unwrap_or_else(|_| serde_json::json!({})),
+        })
+    }));
+    blocks
+}
+
+/// Anthropic 的一条历史 assistant 消息在请求里该长什么样：先是上一轮思考块的
+/// 原文（只在开启回传、并且确实保存过块时才发），然后是文本块。
+///
+/// 这里刻意「不」从 `thinking` 文本重新拼一个 thinking 块——Anthropic 对回传的
+/// 思考块要求完整未修改，没有 signature 的块（或签名与原文不符的块）会被直接
+/// 判为非法请求，所以没有原文块时就当这条消息本来就没有思考内容。
+fn anthropic_assistant_blocks(
+    message: &ChatMessage,
+    pass_thinking: bool,
+) -> Vec<serde_json::Value> {
+    let mut blocks: Vec<serde_json::Value> = Vec::new();
+    if pass_thinking {
+        for block in message.thinking_blocks.iter().flatten() {
+            // 只回传思考类块，别的块类型不往历史里塞
+            if matches!(
+                block.get("type").and_then(|t| t.as_str()),
+                Some("thinking") | Some("redacted_thinking")
+            ) {
+                blocks.push(block.clone());
+            }
+        }
+    }
+    // 空文本块会被 Anthropic 拒掉，所以内容为空就不发文本块
+    if !message.content.is_empty() {
+        blocks.push(serde_json::json!({ "type": "text", "text": message.content }));
+    }
+    blocks
+}
+
+/// 对 OpenAI 兼容的 provider 追加各家开启「保留思考」所需的额外请求参数。
+/// 只在开关打开且 provider 支持时调用。
+fn apply_thinking_passthrough_params(
+    body: &mut serde_json::Value,
+    provider: &str,
+    model: &str,
+) {
+    match provider {
+        "aliyun" => {
+            // Qwen3.6+：模型读取历史消息里的 reasoning_content
+            body["preserve_thinking"] = serde_json::json!(true);
+        }
+        "zhipu" => {
+            // GLM 保留式思考：标准端点默认关闭，需显式 clear_thinking=false
+            body["thinking"] = serde_json::json!({ "type": "enabled", "clear_thinking": false });
+        }
+        "moonshot" if model.contains("k2.6") => {
+            // kimi-k2.6 需要显式 keep all；k2.7-code 恒保留、k3 恒保留且
+            // 拒绝 thinking 参数，这两种只回传 reasoning_content 即可
+            body["thinking"] = serde_json::json!({ "type": "enabled", "keep": "all" });
+        }
+        _ => {}
+    }
+}
+
+fn build_stream_request_body(provider: &str, model: &str, messages: &[ChatMessage], tools: &[MCPTool], enable_thinking: bool, max_tokens: Option<u32>, include_thinking: bool) -> serde_json::Value {
     // 一次流式请求如果在收到任何 token 之前就被停止了（见 `cancel_stream`），
     // 会留下一条内容为空、也没有附件的 assistant 消息。把这种消息原样传回去
     // 作为历史毫无意义，而且有些要求严格的 provider（比如 Moonshot）会直接
@@ -404,6 +584,8 @@ fn build_stream_request_body(provider: &str, model: &str, messages: &[ChatMessag
         .cloned()
         .collect();
     let messages = non_empty.as_slice();
+    // 「回传历史思考内容」只对官方支持的服务商生效，其余 provider 一律不发
+    let pass_thinking = include_thinking && supports_thinking_passthrough(provider);
     match provider {
         "anthropic" => {
             let system_msg = messages.iter().find(|m| m.role == "system").map(|m| m.content.clone());
@@ -430,6 +612,14 @@ fn build_stream_request_body(provider: &str, model: &str, messages: &[ChatMessag
                             b.push(serde_json::json!({"type": "text", "text": m.content}));
                         }
                         b
+                    } else if role == "assistant" && pass_thinking {
+                        // 历史思考内容回传：思考块原文在前，文本在后
+                        let blocks = anthropic_assistant_blocks(m, true);
+                        if blocks.is_empty() {
+                            vec![serde_json::json!({"type": "text", "text": m.content})]
+                        } else {
+                            blocks
+                        }
                     } else {
                         vec![serde_json::json!({"type": "text", "text": m.content})]
                     };
@@ -469,17 +659,7 @@ fn build_stream_request_body(provider: &str, model: &str, messages: &[ChatMessag
             });
 
             if enable_thinking {
-                // Claude 4.6 及以上（Opus 4.6、Sonnet 4.6、Opus 4.7、Opus 4.8、Fable 5……）
-                // 用的是新的 adaptive thinking API；budget_tokens 在 4.7+ 上会被 400 拒绝。
-                // 更早的 Claude 3.x / 4.5 系列模型仍然需要旧版的 enabled+budget_tokens 写法。
-                let is_legacy_thinking = model.contains("claude-3")
-                    || model.contains("4-5")
-                    || model.contains("4.5");
-                if is_legacy_thinking {
-                    body["thinking"] = serde_json::json!({"type": "enabled", "budget_tokens": 8000});
-                } else {
-                    body["thinking"] = serde_json::json!({"type": "adaptive"});
-                }
+                body["thinking"] = anthropic_thinking_config(model, pass_thinking);
             }
 
             if let Some(sys) = system_msg {
@@ -607,7 +787,15 @@ fn build_stream_request_body(provider: &str, model: &str, messages: &[ChatMessag
                         }
                         serde_json::json!({"role": m.role, "content": content})
                     } else {
-                        serde_json::json!({"role": m.role, "content": m.content})
+                        let mut msg = serde_json::json!({"role": m.role, "content": m.content});
+                        // 历史思考内容回传：assistant 消息附带 reasoning_content
+                        // （DeepSeek 带 tools 时必需；Kimi/GLM/Qwen 据此做 Preserved Thinking）
+                        if pass_thinking && m.role == "assistant" {
+                            if let Some(thinking) = m.thinking.as_deref().filter(|t| !t.trim().is_empty()) {
+                                msg["reasoning_content"] = serde_json::json!(thinking);
+                            }
+                        }
+                        msg
                     }
                 })
                 .collect();
@@ -618,6 +806,11 @@ fn build_stream_request_body(provider: &str, model: &str, messages: &[ChatMessag
                 "stream": true,
                 "stream_options": { "include_usage": true },
             });
+
+            // 各家开启「保留思考」的额外请求参数（仅支持的服务商 + 开关打开时）
+            if pass_thinking {
+                apply_thinking_passthrough_params(&mut body, provider, model);
+            }
 
             // 未设置时直接省略字段，而不是拿一个猜测值去顶替；这些 provider 并不
             // 强制要求这个字段，而一个写死的小数值会让所有没填这项的用户的长回复
@@ -1032,14 +1225,24 @@ fn parse_sse_line(provider: &str, line: &str) -> Option<StreamContent> {
                             .get("text")
                             .and_then(|t| t.as_str())
                             .map(|s| StreamContent::Text(s.to_string())),
-                        // Extended Thinking 的思考增量。此前被静默丢弃——对
-                        // Anthropic 影响不大（思考后总会有 text_delta 正文），
-                        // 但既然前端有了思考过程展示区，一并转发保持一致。
+                        // Extended Thinking 的思考增量。除了发给前端展示，调用方
+                        // 还会把它拼进对应索引的思考块里，这样收齐的块可以原样
+                        // 回传（见 StreamContent::ThinkingBlockStart 的说明）。
                         Some("thinking_delta") => delta
                             .get("thinking")
                             .and_then(|t| t.as_str())
                             .filter(|s| !s.is_empty())
                             .map(|s| StreamContent::Thinking(s.to_string())),
+                        // 思考块签名：在块的末尾分片到达（Fable 5 这类模型
+                        // thinking 文本恒为空，推理全在 signature 里）。
+                        Some("signature_delta") => delta
+                            .get("signature")
+                            .and_then(|t| t.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(|s| StreamContent::ThinkingSignature {
+                                index,
+                                signature: s.to_string(),
+                            }),
                         Some("input_json_delta") => {
                             let fragment = delta
                                 .get("partial_json")
@@ -1059,18 +1262,32 @@ fn parse_sse_line(provider: &str, line: &str) -> Option<StreamContent> {
                 Some("content_block_start") => {
                     let index = json.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as u32;
                     let block = json.get("content_block")?;
-                    if block.get("type").and_then(|t| t.as_str()) == Some("tool_use") {
-                        let id = block.get("id").and_then(|t| t.as_str()).map(|s| s.to_string());
-                        let name = block.get("name").and_then(|t| t.as_str()).map(|s| s.to_string());
-                        Some(StreamContent::ToolCallDeltas(vec![ToolCallDelta {
-                            index,
-                            id,
-                            name,
-                            arguments_fragment: None,
-                        }]))
-                    } else {
-                        None
+                    match block.get("type").and_then(|t| t.as_str()) {
+                        Some("tool_use") => {
+                            let id = block.get("id").and_then(|t| t.as_str()).map(|s| s.to_string());
+                            let name = block.get("name").and_then(|t| t.as_str()).map(|s| s.to_string());
+                            Some(StreamContent::ToolCallDeltas(vec![ToolCallDelta {
+                                index,
+                                id,
+                                name,
+                                arguments_fragment: None,
+                            }]))
+                        }
+                        // 思考块开头：thinking 文本可能是空的（推理藏在签名里），
+                        // 也要照样建块——丢掉它等于丢掉这一段推理。
+                        Some("thinking") | Some("redacted_thinking") => {
+                            Some(StreamContent::ThinkingBlockStart {
+                                index,
+                                block: block.clone(),
+                            })
+                        }
+                        _ => None,
                     }
+                }
+                // 块结束：thinking 块到这里才算收齐（文本 + signature）。
+                Some("content_block_stop") => {
+                    let index = json.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as u32;
+                    Some(StreamContent::ThinkingBlockStop { index })
                 }
                 Some("message_stop") => Some(StreamContent::Done),
                 _ => None,
@@ -1144,6 +1361,19 @@ enum StreamContent {
     Text(String),
     /// 思考型模型的思考过程增量（reasoning/reasoning_content/thinking_delta）
     Thinking(String),
+    /// Anthropic 思考块开始。`block` 是 `content_block_start` 里那一块原文：
+    /// `thinking` 块的块头（thinking 文本可能为空、signature 可能为空），
+    /// 或者 `redacted_thinking` 块（加密内容已经在 data 里，整块一次到位）。
+    ThinkingBlockStart {
+        index: u32,
+        block: serde_json::Value,
+    },
+    /// Anthropic 思考块的签名增量（`signature_delta`）。签名是分片到达的，
+    /// 必须按顺序拼进对应块的 `signature` 字段，否则回传时会被判为非法块。
+    ThinkingSignature { index: u32, signature: String },
+    /// Anthropic 思考块结束（`content_block_stop`），此时该块已经收齐，
+    /// 可以整块交给前端保存。
+    ThinkingBlockStop { index: u32 },
     ToolCallDeltas(Vec<ToolCallDelta>),
     Usage(TokenUsage),
     Done,
@@ -1205,6 +1435,8 @@ struct StreamedTurn {
     /// 这一轮是否收到过思考增量。部分思考型模型续写时正文为空、只有思考，
     /// 这种情况不能当成"模型什么都没返回"。
     saw_thinking: bool,
+    /// Anthropic 已收齐的思考块（原始内容和签名），仅用于工具续写时回传。
+    thinking_blocks: Vec<serde_json::Value>,
 }
 
 #[derive(Debug)]
@@ -1219,6 +1451,7 @@ enum StreamedTurnEnd {
 enum TurnDelta {
     Text(String),
     Thinking(String),
+    ThinkingBlock(serde_json::Value),
 }
 
 /// 把一批工具调用片段并入累加器。
@@ -1275,6 +1508,7 @@ fn apply_sse_line(
     line: &str,
     turn: &mut StreamedTurn,
     acc: &mut std::collections::BTreeMap<u32, PartialToolCall>,
+    thinking_acc: &mut ThinkingBlockAccumulator,
     on_delta: &mut (dyn FnMut(TurnDelta) + Send),
 ) -> bool {
     match parse_sse_line(provider, line) {
@@ -1285,7 +1519,25 @@ fn apply_sse_line(
         }
         Some(StreamContent::Thinking(text)) => {
             turn.saw_thinking = true;
+            thinking_acc.append_text(&text);
             on_delta(TurnDelta::Thinking(text));
+            false
+        }
+        Some(StreamContent::ThinkingBlockStart { index, block }) => {
+            thinking_acc.start(index, block);
+            false
+        }
+        Some(StreamContent::ThinkingSignature { index, signature }) => {
+            thinking_acc.append_signature(index, &signature);
+            false
+        }
+        Some(StreamContent::ThinkingBlockStop { index }) => {
+            if let Some(block) = thinking_acc.finish(index) {
+                if acc.is_empty() {
+                    turn.thinking_blocks.push(block.clone());
+                }
+                on_delta(TurnDelta::ThinkingBlock(block));
+            }
             false
         }
         Some(StreamContent::ToolCallDeltas(deltas)) => {
@@ -1316,6 +1568,7 @@ async fn read_turn_stream(
     let mut buffer: Vec<u8> = Vec::new();
     let mut turn = StreamedTurn::default();
     let mut acc: std::collections::BTreeMap<u32, PartialToolCall> = std::collections::BTreeMap::new();
+    let mut thinking_acc = ThinkingBlockAccumulator::default();
 
     'read: loop {
         tokio::select! {
@@ -1330,7 +1583,7 @@ async fn read_turn_stream(
                         if line.is_empty() {
                             continue;
                         }
-                        if apply_sse_line(provider, line, &mut turn, &mut acc, on_delta) {
+                        if apply_sse_line(provider, line, &mut turn, &mut acc, &mut thinking_acc, on_delta) {
                             break 'read;
                         }
                     }
@@ -1340,7 +1593,7 @@ async fn read_turn_stream(
                     // 流结束了，但最后一行可能没有换行；Google 也从不发明确的结束信号。
                     let line = String::from_utf8_lossy(&buffer).trim().to_string();
                     if !line.is_empty() {
-                        apply_sse_line(provider, &line, &mut turn, &mut acc, on_delta);
+                        apply_sse_line(provider, &line, &mut turn, &mut acc, &mut thinking_acc, on_delta);
                     }
                     break 'read;
                 }
@@ -1348,6 +1601,12 @@ async fn read_turn_stream(
         }
     }
 
+    for block in thinking_acc.take_pending() {
+        if acc.is_empty() {
+            turn.thinking_blocks.push(block.clone());
+        }
+        on_delta(TurnDelta::ThinkingBlock(block));
+    }
     turn.tool_calls = finish_tool_calls(acc);
     Ok(StreamedTurnEnd::Finished(turn))
 }
@@ -1412,6 +1671,17 @@ async fn stream_turn(
             emit_stream_chunk(app_handle, request, message_id, text, false, false);
         }
         TurnDelta::Thinking(text) => emit_stream_chunk(app_handle, request, message_id, text, true, false),
+        TurnDelta::ThinkingBlock(block) => {
+            let mut ignored = Vec::new();
+            emit_thinking_block(
+                app_handle,
+                &request.session_id,
+                message_id,
+                block,
+                &mut ignored,
+                false,
+            );
+        }
     };
     run_streaming_request(
         &request.provider,
@@ -1435,6 +1705,96 @@ fn add_usage(total: &mut Option<TokenUsage>, usage: Option<TokenUsage>) {
             sum.total_tokens += usage.total_tokens;
         }
         None => *total = Some(usage),
+    }
+}
+
+/// Anthropic 思考块的累积器：把 `content_block_start` / `thinking_delta` /
+/// `signature_delta` / `content_block_stop` 这一串事件拼成可以原样回传的完整块。
+///
+/// 为什么不能只存思考文本：Anthropic 要求回传的思考块「完整且未修改」，
+/// `signature`（以及 `redacted_thinking` 的加密数据）都是块的一部分，缺了它
+/// 请求会被直接判为非法；Fable 5 这类模型甚至 thinking 文本恒为空，推理全在
+/// 签名里。所以这里只做原样累积，不重新拼装。
+#[derive(Default)]
+struct ThinkingBlockAccumulator {
+    /// 已开始但还没收尾的块，以 Anthropic 的块索引为键
+    open: std::collections::BTreeMap<u32, serde_json::Value>,
+    /// 当前正在接收文本增量的块索引。Anthropic 是顺序发块的（一个块结束
+    /// 后下一个才开始），所以一个 Option 就够。
+    current: Option<u32>,
+}
+
+impl ThinkingBlockAccumulator {
+    fn start(&mut self, index: u32, block: serde_json::Value) {
+        self.open.insert(index, block);
+        self.current = Some(index);
+    }
+
+    /// 把思考文本增量拼进当前块
+    fn append_text(&mut self, text: &str) {
+        let Some(index) = self.current else { return };
+        let Some(block) = self.open.get_mut(&index) else { return };
+        let merged = format!(
+            "{}{}",
+            block.get("thinking").and_then(|t| t.as_str()).unwrap_or(""),
+            text
+        );
+        block["thinking"] = serde_json::json!(merged);
+    }
+
+    /// 把签名增量拼进指定块（签名在块末尾分片到达）
+    fn append_signature(&mut self, index: u32, signature: &str) {
+        let Some(block) = self.open.get_mut(&index) else { return };
+        let merged = format!(
+            "{}{}",
+            block.get("signature").and_then(|s| s.as_str()).unwrap_or(""),
+            signature
+        );
+        block["signature"] = serde_json::json!(merged);
+    }
+
+    /// 块收尾（`content_block_stop`），返回已经收齐、可以发出的块
+    fn finish(&mut self, index: u32) -> Option<serde_json::Value> {
+        if self.current == Some(index) {
+            self.current = None;
+        }
+        self.open.remove(&index)
+    }
+
+    /// 取走还没收尾的块（服务商没发 stop 时用），按块索引顺序返回
+    fn take_pending(&mut self) -> Vec<serde_json::Value> {
+        std::mem::take(&mut self.open).into_values().collect()
+    }
+}
+
+/// 把一个已经收齐的 Anthropic 思考块发给前端，并记进本轮的块列表。
+/// 发的是块的原始 JSON：前端只负责原样暂存，回传时也原样送回。
+///
+/// `record_in_turn` 为 false 时只发给前端、不进「随工具调用回传」的集合：
+/// 开了交错思考（interleaved thinking）时，同一个助手消息里会是
+/// 思考块、tool_use、思考块、tool_use 这样的交错结构，而本应用回传工具调用
+/// 时是先所有思考块、再所有 tool_use——把第一条 tool_use 之后的思考块挪到
+/// 它前面，等于把块序列重排，反而会被判为非法。所以只回传第一条 tool_use
+/// 之前那一段（丢掉末尾的块是官方明确允许的：可以去掉开头、结尾或全部，
+/// 只要留下的是一段连续序列），准确的重排留给以后真正建出 tool_use 结构时再做。
+fn emit_thinking_block(
+    app_handle: &AppHandle,
+    session_id: &str,
+    message_id: &str,
+    block: serde_json::Value,
+    turn_blocks: &mut Vec<serde_json::Value>,
+    record_in_turn: bool,
+) {
+    let _ = app_handle.emit("stream-chunk", StreamChunk {
+        session_id: session_id.to_string(),
+        message_id: message_id.to_string(),
+        content: String::new(),
+        is_thinking: false,
+        done: false,
+        thinking_block: Some(block.clone()),
+    });
+    if record_in_turn {
+        turn_blocks.push(block);
     }
 }
 
@@ -1568,6 +1928,8 @@ pub async fn stream_message(
                 effective_messages.insert(0, ChatMessage {
                     id: Uuid::new_v4().to_string(),
                     role: "system".to_string(),
+                    thinking: None,
+                    thinking_blocks: None,
                     content: skill_context,
                     timestamp: chrono::Utc::now().timestamp_millis(),
                     error: None,
@@ -1599,9 +1961,15 @@ pub async fn stream_message(
         return Err(LLMError::ApiError("Invalid target URL".to_string()));
     }
 
-    let mut body = build_stream_request_body(&request.provider, &request.model, &effective_messages, &mcp_tools, request.enable_thinking, request.max_tokens);
+    let mut body = build_stream_request_body(&request.provider, &request.model, &effective_messages, &mcp_tools, request.enable_thinking, request.max_tokens, request.include_thinking_history);
     append_skill_tools(&mut body, &request.provider, &autonomous_skills);
-    let headers = build_headers(&request.provider, &api_key);
+    let mut headers = build_headers(&request.provider, &api_key);
+    // 思考块回传必须带上对应的 Anthropic beta 头（见 apply_anthropic_thinking_beta）
+    apply_anthropic_thinking_beta(
+        &request.provider,
+        &mut headers,
+        request.include_thinking_history && supports_thinking_passthrough(&request.provider),
+    );
 
     log::debug!("Constructed URL for provider {}: {}", request.provider, url);
 
@@ -1917,6 +2285,7 @@ async fn finalize_turn(
     let url = build_url(&request.provider, &request.base_url, &request.model, true);
 
     let mut usage_total: Option<TokenUsage> = None;
+    let mut turn_thinking_blocks = first_turn.thinking_blocks.clone();
     let mut turn = first_turn;
     let mut rounds: Vec<ToolRound> = Vec::new();
     let mut emitted_text = !turn.text.trim().is_empty();
@@ -1952,19 +2321,24 @@ async fn finalize_turn(
             enforce_round_tool_budget(&mut rounds);
         }
 
-        let body = build_continuation_body(
+        let body = build_continuation_body_with_thinking(
             &request.provider,
             &request.model,
             effective_messages,
             &rounds,
             mcp_tools,
             autonomous_skills,
+            turn_thinking_blocks,
             max_tokens,
             request.enable_thinking,
             force_final,
+            request.include_thinking_history,
         );
         match stream_turn(app_handle, request, message_id, &url, &body, api_key, cancel_token, emitted_text).await {
-            Ok(StreamedTurnEnd::Finished(next)) => turn = next,
+            Ok(StreamedTurnEnd::Finished(next)) => {
+                turn_thinking_blocks = next.thinking_blocks.clone();
+                turn = next;
+            }
             Ok(StreamedTurnEnd::Cancelled) => {
                 emit_stream_chunk(app_handle, request, message_id, String::new(), false, true);
                 return Ok(());
@@ -2030,24 +2404,33 @@ fn report_usage(
 /// 模型随工具调用一起说的话（`ToolRound::text`）会原样放回它自己那条 assistant
 /// 消息里，这样模型看到的是完整的上下文，而不是一串没有任何说明的工具调用。
 ///
-/// Anthropic 例外：开启思考时，API 要求带 tool_use 的 assistant 消息必须以上一轮
-/// 的 thinking 块（含签名）开头，而流读取层目前没有保存这些块，所以 Anthropic 的
-/// 续写请求不带思考配置（和改动前一致），否则会被 400 拒绝。
-fn build_continuation_body(
+/// Anthropic 要求带 tool_use 的 assistant 消息以本轮原样思考块（含签名）开头；
+/// 这些块由流读取层保留，并仅在回传开关启用时随工具续写发送。
+fn build_continuation_body_with_thinking(
     provider: &str,
     model: &str,
     original_messages: &[ChatMessage],
     rounds: &[ToolRound],
     mcp_tools: &[MCPTool],
     autonomous_skills: &[Skill],
+    turn_thinking_blocks: &[serde_json::Value],
     max_tokens: Option<u32>,
     enable_thinking: bool,
     force_final: bool,
+    include_thinking: bool,
 ) -> serde_json::Value {
     const FINAL_NOTICE: &str = "工具调用次数已达上限。现在禁止再调用任何工具；请仅基于已有结果给出最终回答，并明确列出仍未完成或无法确认的工作。";
 
-    let thinking = enable_thinking && provider != "anthropic";
-    let mut body = build_stream_request_body(provider, model, original_messages, mcp_tools, thinking, max_tokens);
+    let pass_thinking = include_thinking && supports_thinking_passthrough(provider);
+    let mut body = build_stream_request_body(
+        provider,
+        model,
+        original_messages,
+        mcp_tools,
+        enable_thinking,
+        max_tokens,
+        include_thinking,
+    );
 
     match provider {
         "anthropic" => {
@@ -2055,20 +2438,22 @@ fn build_continuation_body(
             // assistant 消息和一条 user 消息（它强制要求 user/assistant 严格
             // 交替），不像下面 OpenAI 那种一个结果对应一条工具消息的形状。
             let msgs = body["messages"].as_array_mut().expect("anthropic body has messages");
-            for round in rounds {
-                let mut assistant_blocks: Vec<serde_json::Value> = Vec::new();
+            for (index, round) in rounds.iter().enumerate() {
+                let mut assistant_blocks = anthropic_tool_round_assistant_blocks(
+                    &[],
+                    turn_thinking_blocks,
+                    pass_thinking,
+                    index == 0,
+                );
                 if !round.text.trim().is_empty() {
                     assistant_blocks.push(serde_json::json!({ "type": "text", "text": round.text.trim() }));
                 }
-                assistant_blocks.extend(round.calls.iter().map(|tc| {
-                    serde_json::json!({
-                        "type": "tool_use",
-                        "id": tc.id,
-                        "name": tc.function.name,
-                        "input": serde_json::from_str::<serde_json::Value>(&tc.function.arguments)
-                            .unwrap_or_else(|_| serde_json::json!({})),
-                    })
-                }));
+                assistant_blocks.extend(anthropic_tool_round_assistant_blocks(
+                    &round.calls,
+                    &[],
+                    false,
+                    false,
+                ));
                 msgs.push(serde_json::json!({ "role": "assistant", "content": assistant_blocks }));
 
                 let mut content: Vec<serde_json::Value> = round
@@ -2172,9 +2557,34 @@ fn build_continuation_body(
             }
         }
     }
-
     append_skill_tools(&mut body, provider, autonomous_skills);
     body
+}
+
+fn build_continuation_body(
+    provider: &str,
+    model: &str,
+    original_messages: &[ChatMessage],
+    rounds: &[ToolRound],
+    mcp_tools: &[MCPTool],
+    autonomous_skills: &[Skill],
+    max_tokens: Option<u32>,
+    enable_thinking: bool,
+    force_final: bool,
+) -> serde_json::Value {
+    build_continuation_body_with_thinking(
+        provider,
+        model,
+        original_messages,
+        rounds,
+        mcp_tools,
+        autonomous_skills,
+        &[],
+        max_tokens,
+        enable_thinking,
+        force_final,
+        false,
+    )
 }
 
 /// 模型想要执行的一次工具调用，已经完整解析好、可以直接派发。和上面私有的、
@@ -2195,6 +2605,59 @@ pub enum TurnOutcome {
     ToolCalls(Vec<PendingToolCall>),
 }
 
+/// 一次往返里模型产出的思考内容。两半各有用途，不能互相替代：
+///
+/// - `text`：reasoning 文本（OpenAI 系的 reasoning_content、Anthropic 思考块拼起来的文本）。
+///   落库、供“历史思考回传”里的文本形式使用；不当作回复内容展示给用户。
+/// - `blocks`：Anthropic 思考块原文（含 signature）。只能原样回传，不能从文本重拼。
+/// - `raw_blocks`：Anthropic 这一轮返回的完整 content 块（thinking + tool_use，按原顺序）。
+///   工具轮内部回放时直接用它：思考块要求“完整且未修改”，原样放回比重新拼一遍安全得多
+///   （交错思考时“思考块、tool_use、思考块、tool_use”的顺序也才保得住）。
+#[derive(Debug, Clone, Default)]
+pub struct TurnThinking {
+    pub text: Option<String>,
+    pub blocks: Vec<serde_json::Value>,
+    pub raw_blocks: Option<Vec<serde_json::Value>>,
+}
+
+impl TurnThinking {
+    pub fn is_empty(&self) -> bool {
+        self.text.is_none() && self.blocks.is_empty()
+    }
+}
+
+/// `run_turn` 的完整返回：结果本身 + 这次往返的思考内容。
+#[derive(Debug)]
+pub struct TurnResult {
+    pub outcome: TurnOutcome,
+    pub thinking: TurnThinking,
+}
+
+/// 从 Anthropic 的 content 块数组里拆出思考内容：思考块只取 thinking/redacted_thinking
+/// （原样保留，含签名），文本则是把它们拼起来的结果（用于入库和界面）。
+fn thinking_from_anthropic_blocks(blocks: &[serde_json::Value]) -> TurnThinking {
+    let thinking_blocks: Vec<serde_json::Value> = blocks
+        .iter()
+        .filter(|b| {
+            matches!(
+                b.get("type").and_then(|t| t.as_str()),
+                Some("thinking") | Some("redacted_thinking")
+            )
+        })
+        .cloned()
+        .collect();
+    let text: String = thinking_blocks
+        .iter()
+        .filter_map(|b| b.get("thinking").and_then(|t| t.as_str()))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    TurnThinking {
+        text: if text.trim().is_empty() { None } else { Some(text) },
+        blocks: thinking_blocks,
+        raw_blocks: Some(blocks.to_vec()),
+    }
+}
+
 /// 把一段扁平的 `ChatMessage` 历史，构造成 provider 原生格式的"目前为止的
 /// 对话" JSON 数组。这是 `build_stream_request_body` 那种内联消息映射的
 /// 多轮版本：一个扁平的 `ChatMessage` 列表没法表示 tool_use/tool_result 这
@@ -2202,7 +2665,11 @@ pub enum TurnOutcome {
 /// 所以需要多轮工具调用的调用方——也就是 Workspace Agent 循环——在这里
 /// 一次性构造出原生数组，然后用 `append_tool_round` / `append_text_reply`
 /// 在原地随轮次增长，而不是每次都重新推导一遍。
-pub fn build_native_messages(provider: &str, messages: &[ChatMessage]) -> Vec<serde_json::Value> {
+///
+/// `include_thinking` 与普通聊天页的开关同一个语义：把历史助手消息里的思考
+/// 一并回传给服务商（Anthropic 用原始思考块，OpenAI 系用 reasoning_content）。
+pub fn build_native_messages(provider: &str, messages: &[ChatMessage], include_thinking: bool) -> Vec<serde_json::Value> {
+    let pass_thinking = include_thinking && supports_thinking_passthrough(provider);
     match provider {
         "anthropic" => messages
             .iter()
@@ -2210,7 +2677,6 @@ pub fn build_native_messages(provider: &str, messages: &[ChatMessage]) -> Vec<se
             .map(|m| {
                 let role = if m.role == "assistant" { "assistant" } else { "user" };
                 if role == "user" && !m.images.is_empty() {
-                    // 与 build_stream_request_body 同款的图片块形状
                     let mut blocks: Vec<serde_json::Value> = m.images.iter().map(|img| serde_json::json!({
                         "type": "image",
                         "source": { "type": "base64", "media_type": img.media_type, "data": img.data }
@@ -2219,6 +2685,13 @@ pub fn build_native_messages(provider: &str, messages: &[ChatMessage]) -> Vec<se
                         blocks.push(serde_json::json!({"type": "text", "text": m.content}));
                     }
                     serde_json::json!({ "role": role, "content": blocks })
+                } else if role == "assistant" && pass_thinking && m.thinking_blocks.is_some() {
+                    let blocks = anthropic_assistant_blocks(m, true);
+                    if blocks.is_empty() {
+                        serde_json::json!({ "role": role, "content": m.content })
+                    } else {
+                        serde_json::json!({ "role": role, "content": blocks })
+                    }
                 } else {
                     serde_json::json!({ "role": role, "content": m.content })
                 }
@@ -2262,6 +2735,13 @@ pub fn build_native_messages(provider: &str, messages: &[ChatMessage]) -> Vec<se
                         }));
                     }
                     serde_json::json!({ "role": m.role, "content": content })
+                } else if m.role == "assistant" && pass_thinking {
+                    // 历史思考回传（OpenAI 系）：assistant 消息带上 reasoning_content
+                    let mut msg = serde_json::json!({ "role": m.role, "content": m.content });
+                    if let Some(thinking) = m.thinking.as_deref().filter(|t| !t.trim().is_empty()) {
+                        msg["reasoning_content"] = serde_json::json!(thinking);
+                    }
+                    msg
                 } else {
                     serde_json::json!({ "role": m.role, "content": m.content })
                 }
@@ -2278,18 +2758,25 @@ pub fn append_tool_round(
     native_messages: &mut Vec<serde_json::Value>,
     calls: &[PendingToolCall],
     results: &[serde_json::Value],
+    // Anthropic：模型这一轮返回的原始 content 块（thinking + tool_use，按原顺序）。
+    // 原样回放比重新拼安全：思考块要求“完整且未修改”，交错思考的顺序也只有
+    // 原样拷过来才保得住。None/空 时回退到只拼 tool_use 块的老行为。
+    raw_blocks: Option<&[serde_json::Value]>,
 ) {
     match provider {
         "anthropic" => {
-            let tool_use_blocks: Vec<_> = calls
-                .iter()
-                .map(|c| {
-                    serde_json::json!({
-                        "type": "tool_use", "id": c.id, "name": c.name, "input": c.arguments,
+            let assistant_blocks: Vec<serde_json::Value> = match raw_blocks.filter(|b| !b.is_empty()) {
+                Some(blocks) => blocks.to_vec(),
+                None => calls
+                    .iter()
+                    .map(|c| {
+                        serde_json::json!({
+                            "type": "tool_use", "id": c.id, "name": c.name, "input": c.arguments,
+                        })
                     })
-                })
-                .collect();
-            native_messages.push(serde_json::json!({ "role": "assistant", "content": tool_use_blocks }));
+                    .collect(),
+            };
+            native_messages.push(serde_json::json!({ "role": "assistant", "content": assistant_blocks }));
 
             let tool_result_blocks: Vec<_> = calls
                 .iter()
@@ -2350,10 +2837,35 @@ pub fn append_tool_round(
 /// 把模型自己的最终纯文本回复追加到原生消息数组上，这样下一次外层调用
 /// `run_turn`（比如等到一条新的 Workspace 消息到达时）就能把它当作
 /// 之前的 assistant 历史看到。
-pub fn append_text_reply(provider: &str, native_messages: &mut Vec<serde_json::Value>, text: &str) {
+pub fn append_text_reply(
+    provider: &str,
+    native_messages: &mut Vec<serde_json::Value>,
+    text: &str,
+    // 这段回复对应的思考（已在回传开关打开时才有意义）：一次性回放成
+    // 「思考块 + 文本」形状，而不是仅仅追加一条纯文本——同一次对话里模型
+    // 看到自己的历史时才不会把刚才那段推理凭空断掉。
+    thinking: Option<&TurnThinking>,
+    include_thinking: bool,
+) {
+    // 开关只在官方支持这个用法的服务商上生效（与聊天路径同一套名单）
+    let include_thinking = include_thinking && supports_thinking_passthrough(provider);
+    let thinking = thinking.filter(|t| include_thinking && !t.is_empty());
     match provider {
         "google" => native_messages.push(serde_json::json!({ "role": "model", "parts": [{ "text": text }] })),
-        _ => native_messages.push(serde_json::json!({ "role": "assistant", "content": text })),
+        "anthropic" => {
+            let mut blocks: Vec<serde_json::Value> = thinking.map(|t| t.blocks.clone()).unwrap_or_default();
+            blocks.push(serde_json::json!({ "type": "text", "text": text }));
+            native_messages.push(serde_json::json!({ "role": "assistant", "content": blocks }));
+        }
+        _ => {
+            let mut message = serde_json::json!({ "role": "assistant", "content": text });
+            if let Some(t) = thinking {
+                if let Some(thinking_text) = t.text.as_deref().filter(|s| !s.trim().is_empty()) {
+                    message["reasoning_content"] = serde_json::json!(thinking_text);
+                }
+            }
+            native_messages.push(message);
+        }
     }
 }
 
@@ -2394,7 +2906,8 @@ pub async fn run_turn(
     max_tokens: Option<u32>,
     enable_thinking: bool,
     allow_reasoning_fallback: bool,
-) -> Result<TurnOutcome, LLMError> {
+    include_thinking: bool,
+) -> Result<TurnResult, LLMError> {
     run_turn_with_cancel(
         provider,
         model,
@@ -2406,6 +2919,7 @@ pub async fn run_turn(
         max_tokens,
         enable_thinking,
         allow_reasoning_fallback,
+        include_thinking,
         None,
     )
     .await
@@ -2425,13 +2939,16 @@ pub(crate) async fn run_turn_with_cancel(
     max_tokens: Option<u32>,
     enable_thinking: bool,
     allow_reasoning_fallback: bool,
+    include_thinking: bool,
     cancel_token: Option<&CancellationToken>,
-) -> Result<TurnOutcome, LLMError> {
+) -> Result<TurnResult, LLMError> {
     let url = build_url(provider, base_url, model, false);
     let client = create_http_client(&url)?;
-    let body = build_run_turn_body(provider, model, system_prompt, native_messages, tools, max_tokens, enable_thinking);
+    let body = build_run_turn_body(provider, model, system_prompt, native_messages, tools, max_tokens, enable_thinking, include_thinking);
 
-    let headers = build_headers(provider, api_key);
+    let mut headers = build_headers(provider, api_key);
+    // 与普通聊天路径一致：思考块回传要带上对应的 Anthropic beta 头
+    apply_anthropic_thinking_beta(provider, &mut headers, include_thinking && supports_thinking_passthrough(provider));
     let request_builder = client.post(&url).headers(headers).json(&body);
     let request_flow = async {
         let response = send_with_retry(
@@ -2471,7 +2988,10 @@ pub(crate) async fn run_turn_with_cancel(
                 })
                 .collect();
             if !calls.is_empty() {
-                return Ok(TurnOutcome::ToolCalls(calls));
+                return Ok(TurnResult {
+                    outcome: TurnOutcome::ToolCalls(calls),
+                    thinking: thinking_from_anthropic_blocks(&blocks),
+                });
             }
             let text = blocks
                 .iter()
@@ -2480,7 +3000,10 @@ pub(crate) async fn run_turn_with_cancel(
                 .and_then(|t| t.as_str())
                 .unwrap_or("")
                 .to_string();
-            Ok(TurnOutcome::Text(text))
+            Ok(TurnResult {
+                outcome: TurnOutcome::Text(text),
+                thinking: thinking_from_anthropic_blocks(&blocks),
+            })
         }
         "google" => {
             let parts = json
@@ -2502,10 +3025,10 @@ pub(crate) async fn run_turn_with_cancel(
                 })
                 .collect();
             if !calls.is_empty() {
-                return Ok(TurnOutcome::ToolCalls(calls));
+                return Ok(TurnResult { outcome: TurnOutcome::ToolCalls(calls), thinking: TurnThinking::default() });
             }
             let text: String = parts.iter().filter_map(|p| p.get("text").and_then(|t| t.as_str())).collect();
-            Ok(TurnOutcome::Text(text))
+            Ok(TurnResult { outcome: TurnOutcome::Text(text), thinking: TurnThinking::default() })
         }
         _ => {
             let message = json
@@ -2531,7 +3054,7 @@ pub(crate) async fn run_turn_with_cancel(
                 })
                 .unwrap_or_default();
             if !calls.is_empty() {
-                return Ok(TurnOutcome::ToolCalls(calls));
+                return Ok(TurnResult { outcome: TurnOutcome::ToolCalls(calls), thinking: openai_reasoning_thinking(&message) });
             }
             let (text, used_reasoning_fallback) = if allow_reasoning_fallback {
                 extract_compaction_response_text(&message)
@@ -2550,9 +3073,24 @@ pub(crate) async fn run_turn_with_cancel(
                     text.len()
                 );
             }
-            Ok(TurnOutcome::Text(text))
+            Ok(TurnResult {
+                outcome: TurnOutcome::Text(text),
+                thinking: openai_reasoning_thinking(&message),
+            })
         }
     }
+}
+
+/// OpenAI 兼容响应里的思考文本：`reasoning_content`（DeepSeek/Kimi/GLM/Qwen）或
+/// `reasoning`（部分本地模型）。只当文本用（落库 + 回传），不当回复内容。
+fn openai_reasoning_thinking(message: &serde_json::Value) -> TurnThinking {
+    let text = message
+        .get("reasoning_content")
+        .and_then(|value| value.as_str())
+        .or_else(|| message.get("reasoning").and_then(|value| value.as_str()))
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| value.to_string());
+    TurnThinking { text, blocks: Vec::new(), raw_blocks: None }
 }
 
 /// `run_turn` 的纯请求体构造逻辑，单独拆出来是为了让每家 provider 的
@@ -2567,7 +3105,10 @@ fn build_run_turn_body(
     tools: &[MCPTool],
     max_tokens: Option<u32>,
     enable_thinking: bool,
+    include_thinking: bool,
 ) -> serde_json::Value {
+    // 与聊天路径同一个语义：只对官方支持思考回传的服务商生效
+    let pass_thinking = include_thinking && supports_thinking_passthrough(provider);
     match provider {
         "anthropic" => {
             // 和 build_stream_request_body 一样的原因：max_tokens 对 Anthropic
@@ -2626,11 +3167,7 @@ fn build_run_turn_body(
                 "model": model, "messages": msgs, "max_tokens": max_tokens_val, "stream": false,
             });
             if enable_thinking {
-                if is_legacy_thinking {
-                    b["thinking"] = serde_json::json!({"type": "enabled", "budget_tokens": 8000});
-                } else {
-                    b["thinking"] = serde_json::json!({"type": "adaptive"});
-                }
+                b["thinking"] = anthropic_thinking_config(model, pass_thinking);
             }
             if let Some(sys) = system_prompt.filter(|s| !s.trim().is_empty()) {
                 // 对同一个 Agent，system prompt 每次请求都完全一样，所以它是
@@ -2702,6 +3239,10 @@ fn build_run_turn_body(
                     })
                     .collect();
                 b["tools"] = serde_json::json!(tools_json);
+            }
+            // 与聊天路径同款：各家开启「保留思考」的额外请求参数
+            if pass_thinking {
+                apply_thinking_passthrough_params(&mut b, provider, model);
             }
             b
         }
@@ -2864,8 +3405,8 @@ pub(crate) async fn auto_compact_messages(provider: &str, model: &str, api_key: 
     let source = serde_json::to_string(&old).map_err(|e|LLMError::ApiError(e.to_string()))?;
     // 每轮有界输入；超限不截掉关键早期决策，而是交给手动压缩处理。
     if source.len()>600_000 { return Err(LLMError::ApiError("历史超出自动摘要输入上限，请先手动压缩上下文".into())); }
-    let outcome = run_turn_with_cancel(provider,model,api_key,base_url,Some(COMPACTION_SYSTEM_PROMPT),&[serde_json::json!({"role":"user","content":source})],&[],Some(3000),false,true,Some(cancel)).await?;
-    match outcome {
+    let outcome = run_turn_with_cancel(provider,model,api_key,base_url,Some(COMPACTION_SYSTEM_PROMPT),&[serde_json::json!({"role":"user","content":source})],&[],Some(3000),false,true,false,Some(cancel)).await?;
+    match outcome.outcome {
         TurnOutcome::Text(summary) if !summary.trim().is_empty() => Ok(Some(ContextCompaction {summary,preserve_from_timestamp:boundary,created_at:chrono::Utc::now().timestamp_millis()})),
         _ => Err(LLMError::ApiError("自动摘要未返回有效正文，完整历史已保留".into()))
     }
@@ -2876,7 +3417,19 @@ fn append_memory_prompt(messages: &mut Vec<ChatMessage>, prompt: String) {
     if let Some(system) = messages.iter_mut().find(|m|m.role=="system") {
         system.content.push_str("\n\n"); system.content.push_str(&prompt);
     } else {
-        messages.insert(0, ChatMessage {id:Uuid::new_v4().to_string(),role:"system".into(),content:prompt,timestamp:0,error:None,images:vec![],videos:vec![],token_usage:None, tool_calls: None});
+        messages.insert(0, ChatMessage {
+            id: Uuid::new_v4().to_string(),
+            role: "system".into(),
+            content: prompt,
+            timestamp: 0,
+            error: None,
+            images: vec![],
+            videos: vec![],
+            thinking: None,
+            thinking_blocks: None,
+            token_usage: None,
+            tool_calls: None,
+        });
     }
 }
 
@@ -2929,6 +3482,8 @@ pub(crate) fn apply_context_compaction(
             error: None,
             images: vec![],
             videos: vec![],
+            thinking: None,
+            thinking_blocks: None,
             token_usage: None,
             tool_calls: None,
         });
@@ -2978,9 +3533,10 @@ pub async fn compact_chat_context(
         Some(request.max_tokens.unwrap_or(3_000).clamp(1_000, 6_000)),
         false,
         true,
+        false,
     )
     .await?;
-    let summary = match outcome {
+    let summary = match outcome.outcome {
         TurnOutcome::Text(text) if !text.trim().is_empty() => text,
         TurnOutcome::Text(_) => return Err(LLMError::ApiError("模型没有返回可用的上下文摘要".to_string())),
         TurnOutcome::ToolCalls(_) => return Err(LLMError::ApiError("压缩模型意外请求了工具调用".to_string())),
@@ -3158,10 +3714,10 @@ mod provider_tool_calling_tests {
     fn anthropic_request_body_carries_tools_in_anthropic_shape() {
         let messages = vec![ChatMessage {
             id: "1".into(), role: "user".into(), content: "hi".into(),
-            timestamp: 0, error: None, images: vec![], videos: vec![], token_usage: None,
-            tool_calls: None,
+            timestamp: 0, error: None, images: vec![], videos: vec![],
+            thinking: None, thinking_blocks: None, token_usage: None, tool_calls: None,
         }];
-        let body = build_stream_request_body("anthropic", "claude-3-5-sonnet", &messages, &[sample_tool()], false, None);
+        let body = build_stream_request_body("anthropic", "claude-3-5-sonnet", &messages, &[sample_tool()], false, None, false);
         let tools = body["tools"].as_array().expect("tools should be an array");
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0]["name"], "get_weather");
@@ -3172,8 +3728,8 @@ mod provider_tool_calling_tests {
     fn msg(role: &str, content: &str) -> ChatMessage {
         ChatMessage {
             id: content.into(), role: role.into(), content: content.into(),
-            timestamp: 0, error: None, images: vec![], videos: vec![], token_usage: None,
-            tool_calls: None,
+            timestamp: 0, error: None, images: vec![], videos: vec![],
+            thinking: None, thinking_blocks: None, token_usage: None, tool_calls: None,
         }
     }
 
@@ -3185,7 +3741,7 @@ mod provider_tool_calling_tests {
             msg("assistant", "reply 1"),
             msg("user", "turn 2 (newest)"),
         ];
-        let body = build_stream_request_body("anthropic", "claude-opus-4-8", &messages, &[], false, None);
+        let body = build_stream_request_body("anthropic", "claude-opus-4-8", &messages, &[], false, None, false);
 
         // 对这个配置来说，system prompt 每次请求都是稳定不变的，所以始终值得缓存。
         let system = body["system"].as_array().expect("system should be a content-block array");
@@ -3207,7 +3763,7 @@ mod provider_tool_calling_tests {
     fn anthropic_prompt_caching_skips_breakpoint_on_first_message() {
         // 只有一条第一条消息时，还没有可重复的历史——没什么好缓存的。
         let messages = vec![msg("user", "hello")];
-        let body = build_stream_request_body("anthropic", "claude-opus-4-8", &messages, &[], false, None);
+        let body = build_stream_request_body("anthropic", "claude-opus-4-8", &messages, &[], false, None, false);
         let msgs = body["messages"].as_array().unwrap();
         assert_eq!(msgs.len(), 1);
         assert!(msgs[0]["content"][0].get("cache_control").is_none());
@@ -3217,10 +3773,10 @@ mod provider_tool_calling_tests {
     fn google_request_body_groups_tools_under_function_declarations() {
         let messages = vec![ChatMessage {
             id: "1".into(), role: "user".into(), content: "hi".into(),
-            timestamp: 0, error: None, images: vec![], videos: vec![], token_usage: None,
-            tool_calls: None,
+            timestamp: 0, error: None, images: vec![], videos: vec![],
+            thinking: None, thinking_blocks: None, token_usage: None, tool_calls: None,
         }];
-        let body = build_stream_request_body("google", "gemini-1.5-pro", &messages, &[sample_tool()], false, None);
+        let body = build_stream_request_body("google", "gemini-1.5-pro", &messages, &[sample_tool()], false, None, false);
         let tools = body["tools"].as_array().expect("tools should be an array");
         assert_eq!(tools.len(), 1, "Gemini nests every declaration under a single tools[0] entry");
         let declarations = tools[0]["functionDeclarations"].as_array().expect("functionDeclarations array");
@@ -3300,10 +3856,10 @@ mod provider_tool_calling_tests {
     fn openai_shape_unaffected_by_provider_branching() {
         let messages = vec![ChatMessage {
             id: "1".into(), role: "user".into(), content: "hi".into(),
-            timestamp: 0, error: None, images: vec![], videos: vec![], token_usage: None,
-            tool_calls: None,
+            timestamp: 0, error: None, images: vec![], videos: vec![],
+            thinking: None, thinking_blocks: None, token_usage: None, tool_calls: None,
         }];
-        let body = build_stream_request_body("openai", "gpt-4o", &messages, &[sample_tool()], false, None);
+        let body = build_stream_request_body("openai", "gpt-4o", &messages, &[sample_tool()], false, None, false);
         let tools = body["tools"].as_array().expect("tools should be an array");
         assert_eq!(tools[0]["type"], "function");
         assert_eq!(tools[0]["function"]["name"], "get_weather");
@@ -3374,34 +3930,420 @@ mod provider_tool_calling_tests {
         assert!(matches!(parsed, Some(StreamContent::Thinking(ref s)) if s == "Let me think"));
     }
 
+    /// 带思考块原文的助手消息（模拟前端从内存里带回来的历史）
+    fn msg_with_blocks(role: &str, content: &str, blocks: Vec<serde_json::Value>) -> ChatMessage {
+        let mut message = msg(role, content);
+        message.thinking_blocks = Some(blocks);
+        message
+    }
+
+    #[test]
+    fn anthropic_echoes_saved_thinking_blocks_verbatim_only_when_enabled() {
+        let block = serde_json::json!({"type": "thinking", "thinking": "先看天气", "signature": "sig-abc"});
+        let messages = vec![
+            msg("user", "巴黎天气？"),
+            msg_with_blocks("assistant", "我用工具查一下", vec![block.clone()]),
+            msg("user", "继续"),
+        ];
+
+        // 开关关着：历史助手消息只有文本块
+        let off = build_stream_request_body("anthropic", "claude-opus-4-8", &messages, &[], false, None, false);
+        assert_eq!(off["messages"][1]["content"][0]["type"], "text", "开关关着时不应该回传思考块");
+
+        // 开关打开：思考块原样在前，文本在后
+        let on = build_stream_request_body("anthropic", "claude-opus-4-8", &messages, &[], false, None, true);
+        assert_eq!(on["messages"][1]["content"][0], block, "思考块必须原样回传（含 signature）");
+        assert_eq!(on["messages"][1]["content"][1]["type"], "text");
+        assert_eq!(on["messages"][1]["content"][1]["text"], "我用工具查一下");
+    }
+
+    #[test]
+    fn anthropic_never_sends_a_thinking_block_without_signature() {
+        // 只有展示用的思考文本、没有原文块（比如重启后从库里读回来的历史）：
+        // 绝不能凭空拼一个 thinking 块——缺 signature 的块会被 Anthropic 直接
+        // 判为非法请求。
+        let mut assistant = msg("assistant", "答案是 42");
+        assistant.thinking = Some("先算一下".to_string());
+        let messages = vec![msg("user", "问题"), assistant, msg("user", "继续")];
+
+        let body = build_stream_request_body("anthropic", "claude-opus-4-8", &messages, &[], false, None, true);
+        let blocks = body["messages"][1]["content"].as_array().expect("content blocks");
+        assert!(
+            blocks.iter().all(|b| b["type"] != "thinking"),
+            "没有原文块时不能自己拼 thinking 块：{blocks:?}"
+        );
+        assert_eq!(blocks[0]["text"], "答案是 42", "文本内容不受影响");
+    }
+
+    #[test]
+    fn anthropic_thinking_config_matches_model_generation_and_drops_stale_blocks() {
+        let messages = vec![msg("user", "hi")];
+
+        // 新模型：adaptive + 前缀漂移时丢块而不是 400
+        let body = build_stream_request_body("anthropic", "claude-opus-4-8", &messages, &[], true, None, true);
+        assert_eq!(body["thinking"]["type"], "adaptive");
+        assert_eq!(body["thinking"]["block_binding"]["prefix_mismatch_behavior"], "drop_block");
+
+        // 开关关着就不能带 block_binding：那个字段没有对应的 beta 头时会被
+        // 当成未知字段 400
+        let body = build_stream_request_body("anthropic", "claude-opus-4-8", &messages, &[], true, None, false);
+        assert!(body["thinking"].get("block_binding").is_none());
+
+        // 老模型仍然走 enabled + budget_tokens（4.7+ 才拒绝 budget_tokens）
+        let body = build_stream_request_body("anthropic", "claude-3-5-sonnet", &messages, &[], true, None, true);
+        assert_eq!(body["thinking"]["type"], "enabled");
+        assert_eq!(body["thinking"]["budget_tokens"], 8000);
+    }
+
+    #[test]
+    fn anthropic_thinking_beta_header_is_added_only_for_passthrough_requests() {
+        let mut headers = build_headers("anthropic", "test-key");
+        apply_anthropic_thinking_beta("anthropic", &mut headers, true);
+        assert_eq!(headers.get("anthropic-beta").unwrap(), "thinking-binding-controls-2026-08-01");
+
+        let mut headers = build_headers("anthropic", "test-key");
+        apply_anthropic_thinking_beta("anthropic", &mut headers, false);
+        assert!(headers.get("anthropic-beta").is_none(), "没开回传就不带 beta 头");
+
+        let mut headers = build_headers("openai", "test-key");
+        apply_anthropic_thinking_beta("openai", &mut headers, true);
+        assert!(headers.get("anthropic-beta").is_none(), "其它服务商不碰这个头");
+    }
+
+    #[test]
+    fn openai_shape_carries_reasoning_content_only_for_supporting_providers() {
+        let mut assistant = msg("assistant", "答案是 42");
+        assistant.thinking = Some("先算一下".to_string());
+        let messages = vec![msg("user", "问题"), assistant, msg("user", "继续")];
+
+        for provider in ["deepseek", "moonshot", "zhipu", "aliyun", "local", "custom"] {
+            let on = build_stream_request_body(provider, "test-model", &messages, &[], false, None, true);
+            assert_eq!(on["messages"][1]["reasoning_content"], "先算一下", "{provider} 开启后应该回传 reasoning_content");
+            let off = build_stream_request_body(provider, "test-model", &messages, &[], false, None, false);
+            assert!(off["messages"][1].get("reasoning_content").is_none(), "{provider} 关闭时不应该回传");
+        }
+
+        // 官方不支持这个用法的厂商（严格实现会拒收未知字段）一律不带
+        for provider in ["openai", "mistral", "siliconflow", "minimax", "doubao"] {
+            let body = build_stream_request_body(provider, "test-model", &messages, &[], false, None, true);
+            assert!(body["messages"][1].get("reasoning_content").is_none(), "{provider} 不应该收到 reasoning_content");
+        }
+    }
+
+    #[test]
+    fn thinking_passthrough_params_match_each_vendor_contract() {
+        let mut aliyun = serde_json::json!({});
+        apply_thinking_passthrough_params(&mut aliyun, "aliyun", "qwen3.6-max");
+        assert_eq!(aliyun["preserve_thinking"], true);
+
+        let mut zhipu = serde_json::json!({});
+        apply_thinking_passthrough_params(&mut zhipu, "zhipu", "glm-5");
+        assert_eq!(zhipu["thinking"]["clear_thinking"], false);
+
+        let mut kimi_26 = serde_json::json!({});
+        apply_thinking_passthrough_params(&mut kimi_26, "moonshot", "kimi-k2.6");
+        assert_eq!(kimi_26["thinking"]["keep"], "all");
+
+        // k2.7-code / k3 恒保留，而且 k3 拒绝 thinking 参数：只回传
+        // reasoning_content，不带任何额外字段
+        for model in ["kimi-k3", "kimi-k2.7-code"] {
+            let mut body = serde_json::json!({});
+            apply_thinking_passthrough_params(&mut body, "moonshot", model);
+            assert!(body.get("thinking").is_none(), "{model} 不应该收到 thinking 参数");
+        }
+    }
+
+    #[test]
+    fn anthropic_thinking_block_accumulates_text_and_signature_into_one_block() {
+        let mut acc = ThinkingBlockAccumulator::default();
+
+        let start = parse_sse_line(
+            "anthropic",
+            r#"data: {"type":"content_block_start","index":1,"content_block":{"type":"thinking","thinking":"","signature":""}}"#,
+        );
+        match start {
+            Some(StreamContent::ThinkingBlockStart { index, block }) => acc.start(index, block),
+            other => panic!("expected ThinkingBlockStart, got {other:?}"),
+        }
+
+        for text in ["先看", "天气"] {
+            let line = format!(r#"data: {{"type":"content_block_delta","index":1,"delta":{{"type":"thinking_delta","thinking":"{text}"}}}}"#);
+            match parse_sse_line("anthropic", &line) {
+                Some(StreamContent::Thinking(chunk)) => acc.append_text(&chunk),
+                other => panic!("expected Thinking, got {other:?}"),
+            }
+        }
+        for signature in ["sig-1", "sig-2"] {
+            let line = format!(r#"data: {{"type":"content_block_delta","index":1,"delta":{{"type":"signature_delta","signature":"{signature}"}}}}"#);
+            match parse_sse_line("anthropic", &line) {
+                Some(StreamContent::ThinkingSignature { index, signature }) => acc.append_signature(index, &signature),
+                other => panic!("expected ThinkingSignature, got {other:?}"),
+            }
+        }
+
+        let stop = parse_sse_line("anthropic", r#"data: {"type":"content_block_stop","index":1}"#);
+        let block = match stop {
+            Some(StreamContent::ThinkingBlockStop { index }) => acc.finish(index).expect("块应该在 stop 时收齐"),
+            other => panic!("expected ThinkingBlockStop, got {other:?}"),
+        };
+        assert_eq!(block["type"], "thinking");
+        assert_eq!(block["thinking"], "先看天气", "思考文本增量要按顺序拼起来");
+        assert_eq!(block["signature"], "sig-1sig-2", "签名分片也要拼起来，否则回传会被判为非法块");
+    }
+
+    #[test]
+    fn anthropic_empty_thinking_and_redacted_blocks_are_kept_intact() {
+        // Fable 5 这类模型 thinking 文本恒为空，推理全在签名里——空文本块
+        // 照样要留住，否则等于丢掉这段推理。
+        let mut acc = ThinkingBlockAccumulator::default();
+        match parse_sse_line(
+            "anthropic",
+            r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}"#,
+        ) {
+            Some(StreamContent::ThinkingBlockStart { index, block }) => acc.start(index, block),
+            other => panic!("expected ThinkingBlockStart, got {other:?}"),
+        }
+        match parse_sse_line(
+            "anthropic",
+            r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"only-signature"}}"#,
+        ) {
+            Some(StreamContent::ThinkingSignature { index, signature }) => acc.append_signature(index, &signature),
+            other => panic!("expected ThinkingSignature, got {other:?}"),
+        }
+        let block = acc.finish(0).expect("空文本块也要收下");
+        assert_eq!(block["thinking"], "");
+        assert_eq!(block["signature"], "only-signature");
+
+        // redacted_thinking 整块一次到位，加密内容必须原样保留
+        let mut acc = ThinkingBlockAccumulator::default();
+        match parse_sse_line(
+            "anthropic",
+            r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"redacted_thinking","data":"ENCRYPTED"}}"#,
+        ) {
+            Some(StreamContent::ThinkingBlockStart { index, block }) => acc.start(index, block),
+            other => panic!("expected ThinkingBlockStart, got {other:?}"),
+        }
+        let block = acc.finish(0).expect("redacted_thinking 应该整块留存");
+        assert_eq!(block["type"], "redacted_thinking");
+        assert_eq!(block["data"], "ENCRYPTED");
+    }
+
+    #[test]
+    fn stream_chunk_and_chat_message_keep_the_frontend_contract() {
+        // 前后端靠 JSON 字段名对接：字段改了但对面没跟上，编译一样过、运行时
+        // 静默失效。所以这里把两端实际用的键锁住。
+        let chunk = StreamChunk {
+            session_id: "s1".to_string(),
+            message_id: "m1".to_string(),
+            content: String::new(),
+            is_thinking: false,
+            done: false,
+            thinking_block: Some(serde_json::json!({"type": "thinking", "thinking": "t", "signature": "s"})),
+        };
+        let json = serde_json::to_value(&chunk).expect("serialize chunk");
+        // 前端读的是 chunk.thinking_block（与 is_thinking / session_id 同款 snake_case）
+        assert_eq!(json["thinking_block"]["signature"], "s");
+        assert!(json["is_thinking"] == false);
+
+        // 普通增量块不带这个键（前端就不用每条都判一下字段是否存在）
+        let plain = StreamChunk { thinking_block: None, ..chunk };
+        let json = serde_json::to_value(&plain).expect("serialize plain chunk");
+        assert!(json.get("thinking_block").is_none());
+
+        // 前端是按 `thinking_blocks`（snake_case，与 thinking、images 一致）回传的
+        let payload = serde_json::json!({
+            "id": "m2",
+            "role": "assistant",
+            "content": "答案",
+            "timestamp": 1,
+            "error": null,
+            "images": [],
+            "videos": [],
+            "thinking": "想过了",
+            "thinking_blocks": [{"type": "thinking", "thinking": "想过了", "signature": "sig"}],
+        });
+        let parsed: ChatMessage = serde_json::from_value(payload).expect("前台发来的消息应该能反序列化");
+        let blocks = parsed.thinking_blocks.expect("思考块必须被收下");
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0]["signature"], "sig");
+    }
+
+    #[test]
+    fn anthropic_tool_round_leads_with_thinking_blocks_on_first_round_only() {
+        // Anthropic 工具调用轮次内必须回传思考块；而同一段块只能在第一轮的
+        // 助手消息里出现一次（重复/重排会被判为非法）。
+        let calls = vec![ToolCall {
+            id: "call_1".to_string(),
+            function: ToolFunction { name: "demo".to_string(), arguments: r#"{"a":1}"#.to_string() },
+        }];
+        let turn_blocks = vec![serde_json::json!({"type": "thinking", "thinking": "想", "signature": "sig"})];
+
+        let first = anthropic_tool_round_assistant_blocks(&calls, &turn_blocks, true, true);
+        assert_eq!(first[0], turn_blocks[0], "第一轮的助手消息必须以思考块开头");
+        assert_eq!(first[1]["type"], "tool_use");
+        assert_eq!(first[1]["id"], "call_1");
+        assert_eq!(first[1]["input"]["a"], 1);
+
+        let later = anthropic_tool_round_assistant_blocks(&calls, &turn_blocks, true, false);
+        assert_eq!(later.len(), 1, "后续轮次不重复带思考块：{later:?}");
+        assert_eq!(later[0]["type"], "tool_use");
+
+        let off = anthropic_tool_round_assistant_blocks(&calls, &turn_blocks, false, true);
+        assert_eq!(off.len(), 1, "开关关着就不带思考块：{off:?}");
+    }
+
+    #[test]
+    fn anthropic_text_block_stop_does_not_flush_thinking_state() {
+        // 普通文本块结束（index 0）不应该把正在累积的 thinking 块（index 1）弄丢
+        let mut acc = ThinkingBlockAccumulator::default();
+        acc.start(1, serde_json::json!({"type": "thinking", "thinking": "", "signature": "s"}));
+        assert!(acc.finish(0).is_none(), "文本块的 stop 不应该产出思考块");
+        assert!(acc.finish(1).is_some(), "思考块的 stop 才产出块");
+    }
+
     #[test]
     fn local_providers_get_reasoning_effort_none_only_when_thinking_disabled() {
         let messages = vec![ChatMessage {
             id: "1".into(), role: "user".into(), content: "hi".into(),
-            timestamp: 0, error: None, images: vec![], videos: vec![], token_usage: None,
-            tool_calls: None,
+            timestamp: 0, error: None, images: vec![], videos: vec![],
+            thinking: None, thinking_blocks: None, token_usage: None, tool_calls: None,
         }];
 
         // 本地服务 + 思考关闭：显式关思考（LM Studio 上 qwen3.5 这类默认思考
         // 的模型只有 reasoning_effort 能关掉，chat_template_kwargs 和 /no_think
         // 实测均无效）
-        let body = build_stream_request_body("local", "qwen3.5-9b", &messages, &[], false, None);
+        let body = build_stream_request_body("local", "qwen3.5-9b", &messages, &[], false, None, false);
         assert_eq!(body["reasoning_effort"], "none");
 
         // 本地服务 + 思考开启：不干预，让模型按默认思考
-        let body = build_stream_request_body("local", "qwen3.5-9b", &messages, &[], true, None);
+        let body = build_stream_request_body("local", "qwen3.5-9b", &messages, &[], true, None, false);
         assert!(body.get("reasoning_effort").is_none());
 
         // 远端商业 provider 一律不发该字段（Mistral 等严格实现会拒收未知字段）
-        let body = build_stream_request_body("openai", "gpt-4o", &messages, &[], false, None);
+        let body = build_stream_request_body("openai", "gpt-4o", &messages, &[], false, None, false);
         assert!(body.get("reasoning_effort").is_none());
 
         // Workspace Agent 的非流式路径同款
-        let native = build_native_messages("local", &messages);
-        let body = build_run_turn_body("local", "qwen3.5-9b", None, &native, &[], None, false);
+        let native = build_native_messages("local", &messages, false);
+        let body = build_run_turn_body("local", "qwen3.5-9b", None, &native, &[], None, false, false);
         assert_eq!(body["reasoning_effort"], "none");
-        let body = build_run_turn_body("local", "qwen3.5-9b", None, &native, &[], None, true);
+        let body = build_run_turn_body("local", "qwen3.5-9b", None, &native, &[], None, true, false);
         assert!(body.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn agent_team_native_messages_replay_thinking_only_when_enabled() {
+        // Agent Team 的历史是从库里重建的扁平消息（build_chat_history），思考
+        // 回放走的就是这里。Anthropic 用原始块（含签名），OpenAI 系用 reasoning_content。
+        let block = serde_json::json!({"type": "thinking", "thinking": "上次想过", "signature": "sig-1"});
+        let mut assistant = msg_with_blocks("assistant", "上次的回复", vec![block.clone()]);
+        assistant.thinking = Some("上次想过".to_string());
+        let messages = vec![msg("user", "用户提问"), assistant];
+
+        // 关着：只剩文本，不带任何思考
+        let off = build_native_messages("anthropic", &messages, false);
+        assert_eq!(off[1]["content"], "上次的回复");
+
+        // 开着：思考块原样在前，文本在后
+        let on = build_native_messages("anthropic", &messages, true);
+        assert_eq!(on[1]["content"][0], block);
+        assert_eq!(on[1]["content"][1]["text"], "上次的回复");
+
+        // OpenAI 系：assistant 带 reasoning_content
+        let deepseek = build_native_messages("deepseek", &messages, true);
+        assert_eq!(deepseek[1]["reasoning_content"], "上次想过");
+        let deepseek_off = build_native_messages("deepseek", &messages, false);
+        assert!(deepseek_off[1].get("reasoning_content").is_none());
+
+        // 不支持这个用法的服务商：开关打开也不动
+        let openai = build_native_messages("openai", &messages, true);
+        assert!(openai[1].get("reasoning_content").is_none());
+    }
+
+    #[test]
+    fn agent_team_tool_round_replays_the_raw_anthropic_blocks_verbatim() {
+        // 交错思考时，助手消息里是“思考块、tool_use、思考块、tool_use”的顺序；
+        // 原样把模型那一轮返回的 content 数组放回去，顺序才不会被打乱。
+        let calls = vec![PendingToolCall {
+            id: "call_1".to_string(),
+            name: "demo".to_string(),
+            arguments: serde_json::json!({"a": 1}),
+        }];
+        let results = vec![serde_json::json!({"ok": true})];
+        let raw = vec![
+            serde_json::json!({"type": "thinking", "thinking": "先想", "signature": "s1"}),
+            serde_json::json!({"type": "tool_use", "id": "call_1", "name": "demo", "input": {"a": 1}}),
+        ];
+
+        let mut native = vec![];
+        append_tool_round("anthropic", &mut native, &calls, &results, Some(&raw));
+        assert_eq!(native[0]["content"], serde_json::json!(raw), "必须原样回放，不得重排");
+        assert_eq!(native[1]["role"], "user", "工具结果紧随其后");
+        assert_eq!(native[1]["content"][0]["type"], "tool_result");
+
+        // 没有原始块时回退到只拼 tool_use（老行为，给思考关掉的场景用）
+        let mut fallback = vec![];
+        append_tool_round("anthropic", &mut fallback, &calls, &results, None);
+        assert_eq!(fallback[0]["content"][0]["type"], "tool_use");
+    }
+
+    #[test]
+    fn agent_team_text_reply_carries_thinking_when_enabled() {
+        let thinking = TurnThinking {
+            text: Some("想过了".to_string()),
+            blocks: vec![serde_json::json!({"type": "thinking", "thinking": "想过了", "signature": "s"})],
+            raw_blocks: None,
+        };
+
+        let mut native = vec![];
+        append_text_reply("anthropic", &mut native, "回复", Some(&thinking), true);
+        assert_eq!(native[0]["content"][0]["type"], "thinking");
+        assert_eq!(native[0]["content"][0]["signature"], "s");
+        assert_eq!(native[0]["content"][1]["text"], "回复");
+
+        // 开关关着：不插入思考块（同一个 TurnThinking 也不发）
+        let mut off = vec![];
+        append_text_reply("anthropic", &mut off, "回复", Some(&thinking), false);
+        assert_eq!(off[0]["content"].as_array().expect("block array").len(), 1);
+
+        // OpenAI 系：回放成 reasoning_content
+        let mut deepseek = vec![];
+        append_text_reply("deepseek", &mut deepseek, "回复", Some(&thinking), true);
+        assert_eq!(deepseek[0]["reasoning_content"], "想过了");
+        assert_eq!(deepseek[0]["content"], "回复");
+
+        // 不支持这个用法的服务商（开关开着也不发）：OpenAI/Mistral 这类严格实现
+        // 会因为未知字段报错，不能把开关当成“对所有服务商都生效”
+        let mut strict = vec![];
+        append_text_reply("openai", &mut strict, "回复", Some(&thinking), true);
+        assert!(strict[0].get("reasoning_content").is_none());
+        assert_eq!(strict[0]["content"], "回复");
+    }
+
+    #[test]
+    fn agent_team_run_turn_body_matches_the_chat_path_rules() {
+        let messages = vec![msg("user", "hi")];
+        let native = build_native_messages("anthropic", &messages, true);
+
+        // 思考开启 + 回传开启：adaptive + drop_block（前缀漂移降级而不是 400）
+        let body = build_run_turn_body("anthropic", "claude-opus-4-8", None, &native, &[], None, true, true);
+        assert_eq!(body["thinking"]["type"], "adaptive");
+        assert_eq!(body["thinking"]["block_binding"]["prefix_mismatch_behavior"], "drop_block");
+
+        // 回传关着：不带 block_binding（那个字段要 beta 头才被接受）
+        let body = build_run_turn_body("anthropic", "claude-opus-4-8", None, &native, &[], None, true, false);
+        assert!(body["thinking"].get("block_binding").is_none());
+
+        // 老模型仍然走 enabled + budget_tokens
+        let body = build_run_turn_body("anthropic", "claude-3-5-sonnet", None, &native, &[], None, true, true);
+        assert_eq!(body["thinking"]["type"], "enabled");
+
+        // OpenAI 系：各家开启保留思考的额外参数只在开关打开时发
+        let native = build_native_messages("zhipu", &messages, true);
+        let body = build_run_turn_body("zhipu", "glm-5", None, &native, &[], None, false, true);
+        assert_eq!(body["thinking"]["clear_thinking"], false);
+        let body = build_run_turn_body("zhipu", "glm-5", None, &native, &[], None, false, false);
+        assert!(body.get("thinking").is_none());
     }
 
     fn image_message() -> ChatMessage {
@@ -3410,6 +4352,8 @@ mod provider_tool_calling_tests {
             timestamp: 0, error: None,
             images: vec![ImageAttachment { data: "AAAA".into(), media_type: "image/png".into() }],
             videos: vec![],
+            thinking: None,
+            thinking_blocks: None,
             token_usage: None,
             tool_calls: None,
         }
@@ -3422,7 +4366,7 @@ mod provider_tool_calling_tests {
         // Zhipu 的 OpenAI 兼容端点、Aliyun、Baidu、Doubao、Moonshot、MiniMax……）
         // 都期望标准 OpenAI 的 `image_url: {"url": "data:..."}` 对象形状。
         for provider in ["openai", "deepseek", "siliconflow", "zhipu", "aliyun", "moonshot"] {
-            let body = build_stream_request_body(provider, "some-model", &messages, &[], false, None);
+            let body = build_stream_request_body(provider, "some-model", &messages, &[], false, None, false);
             let image_url = &body["messages"][0]["content"][1]["image_url"];
             assert!(image_url.is_object(), "{provider}: image_url should be an object with a `url` key, got {image_url:?}");
             assert_eq!(image_url["url"], "data:image/png;base64,AAAA");
@@ -3435,7 +4379,7 @@ mod provider_tool_calling_tests {
         // 的值——已经对照 docs.mistral.ai/capabilities/vision 确认过。
         // 这里如果发嵌套对象形状，服务端会解析失败。
         let messages = vec![image_message()];
-        let body = build_stream_request_body("mistral", "pixtral-large-latest", &messages, &[], false, None);
+        let body = build_stream_request_body("mistral", "pixtral-large-latest", &messages, &[], false, None, false);
         let image_url = &body["messages"][0]["content"][1]["image_url"];
         assert!(image_url.is_string(), "mistral: image_url should be a bare string, got {image_url:?}");
         assert_eq!(image_url, "data:image/png;base64,AAAA");
@@ -3454,7 +4398,7 @@ mod provider_tool_calling_tests {
         let mut native = vec![serde_json::json!({ "role": "user", "content": "what's the weather in SF?" })];
         let calls = vec![sample_call()];
         let results = vec![serde_json::json!({ "temp": 70 })];
-        append_tool_round("anthropic", &mut native, &calls, &results);
+        append_tool_round("anthropic", &mut native, &calls, &results, None);
 
         assert_eq!(native.len(), 3, "original message + 1 assistant tool_use msg + 1 user tool_result msg");
         assert_eq!(native[1]["role"], "assistant");
@@ -3470,7 +4414,7 @@ mod provider_tool_calling_tests {
         let mut native = vec![serde_json::json!({ "role": "user", "parts": [{ "text": "what's the weather in SF?" }] })];
         let calls = vec![sample_call()];
         let results = vec![serde_json::json!({ "temp": 70 })];
-        append_tool_round("google", &mut native, &calls, &results);
+        append_tool_round("google", &mut native, &calls, &results, None);
 
         assert_eq!(native[1]["role"], "model");
         assert_eq!(native[1]["parts"][0]["functionCall"]["name"], "get_weather");
@@ -3485,7 +4429,7 @@ mod provider_tool_calling_tests {
         let mut native = vec![serde_json::json!({ "role": "user", "content": "what's the weather in SF?" })];
         let calls = vec![sample_call()];
         let results = vec![serde_json::json!({ "temp": 70 })];
-        append_tool_round("openai", &mut native, &calls, &results);
+        append_tool_round("openai", &mut native, &calls, &results, None);
 
         assert_eq!(native[1]["role"], "assistant");
         assert_eq!(native[1]["tool_calls"][0]["id"], "call_1");
@@ -3496,35 +4440,37 @@ mod provider_tool_calling_tests {
     #[test]
     fn build_native_messages_matches_provider_shapes() {
         let messages = vec![
-            ChatMessage { id: "0".into(), role: "system".into(), content: "be nice".into(), timestamp: 0, error: None, images: vec![], videos: vec![], token_usage: None, tool_calls: None },
-            ChatMessage { id: "1".into(), role: "user".into(), content: "hi".into(), timestamp: 0, error: None, images: vec![], videos: vec![], token_usage: None, tool_calls: None },
-            ChatMessage { id: "2".into(), role: "assistant".into(), content: "hello".into(), timestamp: 0, error: None, images: vec![], videos: vec![], token_usage: None, tool_calls: None },
+            ChatMessage { id: "0".into(), role: "system".into(), content: "be nice".into(), timestamp: 0, error: None, images: vec![], videos: vec![], thinking: None, thinking_blocks: None, token_usage: None, tool_calls: None },
+            ChatMessage { id: "1".into(), role: "user".into(), content: "hi".into(), timestamp: 0, error: None, images: vec![], videos: vec![], thinking: None, thinking_blocks: None, token_usage: None, tool_calls: None },
+            ChatMessage { id: "2".into(), role: "assistant".into(), content: "hello".into(), timestamp: 0, error: None, images: vec![], videos: vec![], thinking: None, thinking_blocks: None, token_usage: None, tool_calls: None },
         ];
 
-        let anthropic = build_native_messages("anthropic", &messages);
+        let anthropic = build_native_messages("anthropic", &messages, false);
         assert_eq!(anthropic.len(), 2, "system message excluded, carried separately");
         assert_eq!(anthropic[1]["role"], "assistant");
         assert_eq!(anthropic[1]["content"], "hello");
 
-        let google = build_native_messages("google", &messages);
+        let google = build_native_messages("google", &messages, false);
         assert_eq!(google[1]["role"], "model");
         assert_eq!(google[1]["parts"][0]["text"], "hello");
 
-        let openai = build_native_messages("openai", &messages);
+        let openai = build_native_messages("openai", &messages, false);
         assert_eq!(openai.len(), 3, "openai keeps the system message inline");
     }
 
     #[test]
     fn append_text_reply_uses_model_role_for_google_and_assistant_for_others() {
         let mut native = vec![];
-        append_text_reply("google", &mut native, "done");
+        append_text_reply("google", &mut native, "done", None, false);
         assert_eq!(native[0]["role"], "model");
         assert_eq!(native[0]["parts"][0]["text"], "done");
 
         let mut native = vec![];
-        append_text_reply("anthropic", &mut native, "done");
+        append_text_reply("anthropic", &mut native, "done", None, false);
         assert_eq!(native[0]["role"], "assistant");
-        assert_eq!(native[0]["content"], "done");
+        // 统一用 content block 数组：带思考时要在文本前插思考块，形状必须一致
+        assert_eq!(native[0]["content"][0]["type"], "text");
+        assert_eq!(native[0]["content"][0]["text"], "done");
     }
 
     // -----------------------------------------------------------------
@@ -3613,7 +4559,7 @@ mod provider_tool_calling_tests {
         let mut messages=vec![msg("system","原始用户规则"),msg("user","回忆偏好")];
         append_memory_prompt(&mut messages,"记忆参考内容".into());
         for provider in ["openai","anthropic","google"] {
-            let body=build_stream_request_body(provider,"test-model",&messages,&crate::memory::tool_defs(),false,None).to_string();
+            let body=build_stream_request_body(provider,"test-model",&messages,&crate::memory::tool_defs(),false,None,false).to_string();
             assert!(body.contains("原始用户规则"),"{provider}");
             assert!(body.contains("记忆参考内容"),"{provider}");
             assert!(body.contains("memory_search"),"{provider}");
@@ -4085,10 +5031,43 @@ data: {"type":"message_stop"}"#,
     }
 
     #[test]
-    fn anthropic_continuation_never_enables_thinking_because_thinking_blocks_are_not_replayed() {
+    fn anthropic_continuation_replays_thinking_blocks_and_keeps_thinking_enabled() {
         let original = vec![msg("user", "hi")];
-        let body = build_continuation_body("anthropic", "claude-sonnet-4-5", &original, &[sample_round("")], &[], &[], None, true, false);
-        assert!(body.get("thinking").is_none(), "没有 thinking 块可回放时开启思考会被 API 以 400 拒绝");
+        let thinking_block = serde_json::json!({
+            "type": "thinking",
+            "thinking": "先判断是否需要工具",
+            "signature": "sig-preserved",
+        });
+        let round = ToolRound {
+            text: "我来查询。".into(),
+            calls: vec![ToolCall {
+                id: "call_1".into(),
+                function: ToolFunction {
+                    name: "lookup".into(),
+                    arguments: "{}".into(),
+                },
+            }],
+            results: vec![serde_json::json!({"ok": true})],
+        };
+        let body = build_continuation_body_with_thinking(
+            "anthropic",
+            "claude-sonnet-4-5",
+            &original,
+            &[round],
+            &[],
+            &[],
+            &[thinking_block.clone()],
+            None,
+            true,
+            false,
+            true,
+        );
+
+        assert_eq!(body["thinking"]["type"], "enabled");
+        let assistant_blocks = body["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(assistant_blocks[0], thinking_block);
+        assert_eq!(assistant_blocks[1]["type"], "text");
+        assert_eq!(assistant_blocks[2]["type"], "tool_use");
     }
 
     // ---- 流式续写的完整往返（配合真实的 MCP 工具结果） ----
@@ -4223,21 +5202,21 @@ data: {"type":"message_stop"}"#,
     fn run_turn_body_max_tokens_defaults_match_streaming_path_per_provider() {
         let msgs = vec![native_msg("user", "hi")];
         // Anthropic 强制要求这个字段——未设置时退回到一个宽裕的默认值。
-        let anthropic = build_run_turn_body("anthropic", "claude-3-5-sonnet", None, &msgs, &[], None, false);
+        let anthropic = build_run_turn_body("anthropic", "claude-3-5-sonnet", None, &msgs, &[], None, false, false);
         assert_eq!(anthropic["max_tokens"], 32000);
-        let anthropic_set = build_run_turn_body("anthropic", "claude-3-5-sonnet", None, &msgs, &[], Some(1000), false);
+        let anthropic_set = build_run_turn_body("anthropic", "claude-3-5-sonnet", None, &msgs, &[], Some(1000), false, false);
         assert_eq!(anthropic_set["max_tokens"], 1000);
 
         // Google/OpenAI 兼容：未设置时直接省略字段，而不是猜一个会截断长回复
         // 的小上限。
-        let google = build_run_turn_body("google", "gemini-2.5-pro", None, &msgs, &[], None, false);
+        let google = build_run_turn_body("google", "gemini-2.5-pro", None, &msgs, &[], None, false, false);
         assert!(google["generationConfig"].get("maxOutputTokens").is_none());
-        let google_set = build_run_turn_body("google", "gemini-2.5-pro", None, &msgs, &[], Some(2048), false);
+        let google_set = build_run_turn_body("google", "gemini-2.5-pro", None, &msgs, &[], Some(2048), false, false);
         assert_eq!(google_set["generationConfig"]["maxOutputTokens"], 2048);
 
-        let openai = build_run_turn_body("deepseek", "deepseek-chat", None, &msgs, &[], None, false);
+        let openai = build_run_turn_body("deepseek", "deepseek-chat", None, &msgs, &[], None, false, false);
         assert!(openai.get("max_tokens").is_none());
-        let openai_set = build_run_turn_body("deepseek", "deepseek-chat", None, &msgs, &[], Some(4096), false);
+        let openai_set = build_run_turn_body("deepseek", "deepseek-chat", None, &msgs, &[], Some(4096), false, false);
         assert_eq!(openai_set["max_tokens"], 4096);
     }
 
@@ -4246,13 +5225,13 @@ data: {"type":"message_stop"}"#,
         let msgs = vec![native_msg("user", "hi")];
         // Claude 3.x 的旧版 thinking 要求 max_tokens 必须大于 8000，budget_tokens
         // 才有效——一个较小的显式值必须被拉高，不能原样采用。
-        let body = build_run_turn_body("anthropic", "claude-3-5-sonnet", None, &msgs, &[], Some(2000), true);
+        let body = build_run_turn_body("anthropic", "claude-3-5-sonnet", None, &msgs, &[], Some(2000), true, false);
         assert_eq!(body["max_tokens"], 9000);
         assert_eq!(body["thinking"]["type"], "enabled");
         assert_eq!(body["thinking"]["budget_tokens"], 8000);
 
         // 更新的（非 legacy）模型改用 adaptive 形式，没有 budget_tokens。
-        let adaptive = build_run_turn_body("anthropic", "claude-opus-4-6", None, &msgs, &[], Some(2000), true);
+        let adaptive = build_run_turn_body("anthropic", "claude-opus-4-6", None, &msgs, &[], Some(2000), true, false);
         assert_eq!(adaptive["max_tokens"], 2000, "adaptive thinking doesn't force the 9000 floor");
         assert_eq!(adaptive["thinking"]["type"], "adaptive");
     }
@@ -4260,21 +5239,21 @@ data: {"type":"message_stop"}"#,
     #[test]
     fn run_turn_body_thinking_only_applied_to_siliconflow_among_openai_compatible() {
         let msgs = vec![native_msg("user", "hi")];
-        let sf = build_run_turn_body("siliconflow", "qwen3", None, &msgs, &[], None, true);
+        let sf = build_run_turn_body("siliconflow", "qwen3", None, &msgs, &[], None, true, false);
         assert_eq!(sf["enable_thinking"], true);
         assert_eq!(sf["thinking_budget"], 8000);
 
         // SiliconFlow 服务端默认开启思考；关闭时同样必须明确传 false。
-        let sf_without_thinking = build_run_turn_body("siliconflow", "qwen3", None, &msgs, &[], None, false);
+        let sf_without_thinking = build_run_turn_body("siliconflow", "qwen3", None, &msgs, &[], None, false, false);
         assert_eq!(sf_without_thinking["enable_thinking"], false);
         assert!(sf_without_thinking.get("thinking_budget").is_none());
 
         // 其他每一家 OpenAI 兼容的 provider 都是静默不处理，而不是发送一个
         // API 根本不认识的字段。
-        let deepseek = build_run_turn_body("deepseek", "deepseek-chat", None, &msgs, &[], None, true);
+        let deepseek = build_run_turn_body("deepseek", "deepseek-chat", None, &msgs, &[], None, true, false);
         assert!(deepseek.get("enable_thinking").is_none());
 
-        let google = build_run_turn_body("google", "gemini-2.5-pro", None, &msgs, &[], None, true);
+        let google = build_run_turn_body("google", "gemini-2.5-pro", None, &msgs, &[], None, true, false);
         assert_eq!(google["generationConfig"]["thinkingConfig"]["thinkingBudget"], 8000);
     }
 
@@ -4284,7 +5263,7 @@ data: {"type":"message_stop"}"#,
         // 包装成一个带缓存标记的 block；最新的消息（index 2）和最早的第一条
         // （index 0）都必须保持不被标记。
         let msgs = vec![native_msg("user", "first"), native_msg("assistant", "second"), native_msg("user", "third")];
-        let body = build_run_turn_body("anthropic", "claude-3-5-sonnet", Some("be helpful"), &msgs, &[], None, false);
+        let body = build_run_turn_body("anthropic", "claude-3-5-sonnet", Some("be helpful"), &msgs, &[], None, false, false);
         let sent_msgs = body["messages"].as_array().unwrap();
 
         assert_eq!(sent_msgs[0]["content"], "first", "message before the breakpoint stays a plain string");
@@ -4307,7 +5286,7 @@ data: {"type":"message_stop"}"#,
             "content": [{ "type": "tool_result", "tool_use_id": "t1", "content": "42" }]
         });
         let msgs = vec![native_msg("user", "first"), tool_result_msg, native_msg("assistant", "reply")];
-        let body = build_run_turn_body("anthropic", "claude-3-5-sonnet", None, &msgs, &[], None, false);
+        let body = build_run_turn_body("anthropic", "claude-3-5-sonnet", None, &msgs, &[], None, false, false);
         let sent_msgs = body["messages"].as_array().unwrap();
 
         let marked_block = &sent_msgs[1]["content"][0];
@@ -4320,13 +5299,13 @@ data: {"type":"message_stop"}"#,
         let msgs = vec![native_msg("user", "hi")];
         let tool = sample_tool();
 
-        let anthropic = build_run_turn_body("anthropic", "claude-3-5-sonnet", None, &msgs, &[tool.clone()], None, false);
+        let anthropic = build_run_turn_body("anthropic", "claude-3-5-sonnet", None, &msgs, &[tool.clone()], None, false, false);
         assert!(anthropic["tools"][0].get("input_schema").is_some());
 
-        let google = build_run_turn_body("google", "gemini-2.5-pro", None, &msgs, &[tool.clone()], None, false);
+        let google = build_run_turn_body("google", "gemini-2.5-pro", None, &msgs, &[tool.clone()], None, false, false);
         assert!(google["tools"][0]["functionDeclarations"][0].get("parameters").is_some());
 
-        let openai = build_run_turn_body("openai", "gpt-4o", None, &msgs, &[tool], None, false);
+        let openai = build_run_turn_body("openai", "gpt-4o", None, &msgs, &[tool], None, false, false);
         assert_eq!(openai["tools"][0]["type"], "function");
         assert!(openai["tools"][0]["function"].get("parameters").is_some());
     }
@@ -4376,6 +5355,8 @@ data: {"type":"message_stop"}"#,
             error: None,
             images: vec![],
             videos: vec![],
+            thinking: None,
+            thinking_blocks: None,
             token_usage: None,
             tool_calls: None,
         }];
@@ -4388,6 +5369,8 @@ data: {"type":"message_stop"}"#,
                 error: None,
                 images: vec![],
                 videos: vec![],
+                thinking: None,
+                thinking_blocks: None,
                 token_usage: None,
                 tool_calls: None,
             });
@@ -4413,7 +5396,7 @@ data: {"type":"message_stop"}"#,
         }
 
         // 再检查通用 OpenAI 格式的请求体，确保这正是会被发送给模型的消息集合。
-        let body = build_stream_request_body("openai", "test-model", &effective, &[], false, None);
+        let body = build_stream_request_body("openai", "test-model", &effective, &[], false, None, false);
         let request_messages = body["messages"].as_array().expect("OpenAI 请求必须带 messages 数组");
         assert_eq!(request_messages.len(), 7);
         assert!(request_messages[0]["content"].as_str().unwrap().contains("压缩交接摘要"));

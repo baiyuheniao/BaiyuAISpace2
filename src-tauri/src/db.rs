@@ -245,6 +245,8 @@ impl Database {
                 timestamp INTEGER NOT NULL,
                 error TEXT,
                 token_usage TEXT,
+                thinking TEXT,
+                thinking_blocks TEXT,
                 FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
             )
             "#,
@@ -279,6 +281,23 @@ impl Database {
         ).unwrap_or(false);
         if !has_attachments {
             self.conn.execute("ALTER TABLE messages ADD COLUMN attachments TEXT", [])?;
+        }
+
+        // 思考内容（reasoning 文本 + Anthropic 思考块原文）同样入库：之前只存在
+        // 前端内存里，重启应用后历史消息就丢掉了思考，于是「回传历史思考内容」
+        // 在重启后自然失效（Anthropic 还要求回传的块“完整且未修改”，丢掉一部分
+        // 反而会让后面的块也失效）。两列都存文本：thinking 是纯文本，
+        // thinking_blocks 是块的 JSON 数组字符串。
+        for column in ["thinking", "thinking_blocks"] {
+            let exists = self.conn.query_row(
+                &format!("SELECT 1 FROM pragma_table_info('messages') WHERE name = '{column}'"),
+                [],
+                |_| Ok(true),
+            ).unwrap_or(false);
+            if !exists {
+                self.conn.execute(&format!("ALTER TABLE messages ADD COLUMN {column} TEXT"), [])?;
+                log::info!("Database migration: added messages.{column} column");
+            }
         }
 
         // 压缩记录与原消息分表保存：UI/导出继续读取完整消息，模型请求才按这个
@@ -526,18 +545,29 @@ impl Database {
             .filter(|value| !value.is_null() && value.as_array().map_or(true, |items| !items.is_empty()))
             .map(serde_json::to_string)
             .transpose()?;
+        let thinking_blocks = message
+            .thinking_blocks
+            .as_ref()
+            .filter(|blocks| !blocks.is_empty())
+            .map(serde_json::to_string)
+            .transpose()?;
         let attachments = self.store_message_attachments(message)?;
         self.conn.execute(
             r#"
-            INSERT INTO messages (id, session_id, role, content, timestamp, error, token_usage, tool_calls, attachments)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO messages (
+                id, session_id, role, content, timestamp, error, token_usage,
+                tool_calls, attachments, thinking, thinking_blocks
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 content = excluded.content,
                 error = excluded.error,
                 token_usage = excluded.token_usage,
                 tool_calls = excluded.tool_calls,
                 -- 这次保存没带附件（比如只是回写助手回复）时保留原有附件，不当作"清空"
-                attachments = COALESCE(excluded.attachments, messages.attachments)
+                attachments = COALESCE(excluded.attachments, messages.attachments),
+                thinking = excluded.thinking,
+                thinking_blocks = excluded.thinking_blocks
             "#,
             rusqlite::params![
                 message.id,
@@ -549,6 +579,8 @@ impl Database {
                 token_usage,
                 tool_calls,
                 attachments,
+                message.thinking,
+                thinking_blocks,
             ],
         )?;
 
@@ -608,7 +640,7 @@ impl Database {
         
         let mut stmt = self.conn.prepare(
             r#"
-            SELECT id, role, content, timestamp, error, token_usage, tool_calls, attachments
+            SELECT id, role, content, timestamp, error, token_usage, tool_calls, attachments, thinking, thinking_blocks
             FROM messages
             WHERE session_id = ?
             ORDER BY timestamp ASC
@@ -620,6 +652,8 @@ impl Database {
             let token_usage_json: Option<String> = row.get(5)?;
             let tool_calls_json: Option<String> = row.get(6)?;
             let attachments_json: Option<String> = row.get(7)?;
+            let thinking: Option<String> = row.get(8)?;
+            let thinking_blocks_json: Option<String> = row.get(9)?;
             let id: String = row.get(0)?;
             let (images, videos) = match attachments_json.as_deref() {
                 Some(manifest) if include_attachments => self.load_message_attachments(&id, manifest),
@@ -633,6 +667,12 @@ impl Database {
                 error: if error.as_deref() == Some("") { None } else { error },
                 images,
                 videos,
+                // 空字符串当作没有思考内容，避免前端拿到 Some("") 又当成有思考去回传
+                thinking: thinking.filter(|t| !t.is_empty()),
+                thinking_blocks: thinking_blocks_json
+                    .as_deref()
+                    .and_then(|value| serde_json::from_str(value).ok())
+                    .filter(|blocks: &Vec<serde_json::Value>| !blocks.is_empty()),
                 token_usage: token_usage_json.as_deref().and_then(|value| serde_json::from_str(value).ok()),
                 tool_calls: tool_calls_json.as_deref().and_then(|value| serde_json::from_str(value).ok()),
             })
@@ -963,6 +1003,8 @@ mod tests {
             error: None,
             images: vec![],
             videos: vec![],
+            thinking: None,
+            thinking_blocks: None,
             token_usage: None,
             tool_calls,
         }
@@ -1052,6 +1094,7 @@ mod tests {
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].content, "升级前的回复");
         assert_eq!(messages[0].tool_calls, None);
+        assert_eq!(messages[0].thinking, None);
     }
 
     // ---- 图片/视频附件落盘 ----
@@ -1078,6 +1121,8 @@ mod tests {
                 ImageAttachment { data: "/9j/4AAQ".into(), media_type: "image/jpeg".into() },
             ],
             videos: vec![VideoAttachment { data: "AAAAGGZ0eXA=".into(), media_type: "video/mp4".into() }],
+            thinking: None,
+            thinking_blocks: None,
             token_usage: None,
             tool_calls: None,
         }
@@ -1256,5 +1301,36 @@ mod tests {
         assert_eq!(full.messages[0].images.len(), 2);
         assert_eq!(full.messages[0].videos.len(), 1);
         assert!(db.get_session("missing").unwrap().is_none());
+
+    #[test]
+    fn thinking_and_blocks_round_trip_through_the_database() {
+        let db = test_db();
+        db.save_session(&session("s1")).unwrap();
+        let mut message = assistant("m1", 10, "答案是 42", None);
+        message.thinking = Some("先算一下".to_string());
+        message.thinking_blocks = Some(vec![serde_json::json!({
+            "type": "thinking", "thinking": "先算一下", "signature": "sig-abc"
+        })]);
+        db.save_message("s1", &message).expect("save");
+
+        let messages = db.get_messages("s1").expect("read");
+        assert_eq!(messages[0].thinking.as_deref(), Some("先算一下"));
+        let blocks = messages[0].thinking_blocks.as_ref().expect("思考块必须入库并读回");
+        assert_eq!(blocks[0]["signature"], "sig-abc", "签名必须原样存回来");
+    }
+
+    #[test]
+    fn empty_thinking_is_stored_as_null_not_as_an_empty_value() {
+        let db = test_db();
+        db.save_session(&session("s1")).unwrap();
+        let mut message = assistant("m1", 10, "答案", None);
+        message.thinking = Some(String::new());
+        message.thinking_blocks = Some(vec![]);
+        db.save_message("s1", &message).expect("save");
+
+        let messages = db.get_messages("s1").expect("read");
+        assert_eq!(messages[0].thinking, None);
+        assert_eq!(messages[0].thinking_blocks, None);
+    }
     }
 }
