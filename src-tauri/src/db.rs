@@ -1332,5 +1332,4 @@ mod tests {
         assert_eq!(messages[0].thinking, None);
         assert_eq!(messages[0].thinking_blocks, None);
     }
-    }
 }
