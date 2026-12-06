@@ -5,7 +5,9 @@
 use super::*;
 
 pub(crate) const HAS_THINKING_SWITCH: bool = true;
-pub(crate) const SUPPORTS_PASSTHROUGH: bool = true;
+/// Gemini 没有「历史思考内容回传」的概念（官方文档无此字段），
+/// 即使前端打开开关也不会回传。
+pub(crate) const SUPPORTS_PASSTHROUGH: bool = false;
 
 pub(crate) fn build_stream_body(
     messages: &[ChatMessage],

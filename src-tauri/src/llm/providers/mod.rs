@@ -36,8 +36,6 @@ pub(crate) use anthropic::{
     anthropic_assistant_blocks, anthropic_tool_round_assistant_blocks,
     apply_anthropic_thinking_beta,
 };
-#[allow(unused_imports)]
-pub(crate) use anthropic::anthropic_thinking_config;
 pub(crate) use google::google_thinking_config;
 
 /// 这家服务商在界面上是否有「思考开/关」按钮。

@@ -2,6 +2,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+use super::*;
+
 /// LLM 提供商配置
 /// 格式: (提供商标识符, API 端点, 认证头类型)
 ///
@@ -11,8 +13,6 @@
 /// - x_api_key: 使用 x-api-key 头
 /// - api_key: 使用 api-key 头（Azure）
 /// - x_goog_api_key: 使用 x-goog-api-key 头（Google）
-use super::*;
-
 pub(crate) const PROVIDER_CONFIGS: &[(&str, &str, &str)] = &[
     ("openai", "https://api.openai.com/v1/chat/completions", "bearer"),
     ("anthropic", "https://api.anthropic.com/v1/messages", "x_api_key"),
