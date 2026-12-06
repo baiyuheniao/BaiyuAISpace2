@@ -55,7 +55,7 @@ curl https://api.minimax.io/v1/text/chatcompletion_v2 \
 {"type": "video_url", "video_url": {"url": "..."}}
 ```
 
-⚠️ **代码目前没有适配 MiniMax 的视频输入**：`src-tauri/src/commands/llm.rs` 里视频（`ChatMessage.videos`）只有 google 分支会消费，MiniMax 走的通用分支完全不处理 `videos` 字段，用户上传的视频会被静默丢弃。如果要支持 MiniMax 的视频理解，需要单独适配 `video_url` 格式（跟 Gemini 的 `inline_data` 格式不同，不能直接复用）。
+⚠️ **代码目前没有适配 MiniMax 的视频输入**：`src-tauri/src/llm/request.rs` 里视频（`ChatMessage.videos`）只有 google 分支会消费，MiniMax 走的通用分支完全不处理 `videos` 字段，用户上传的视频会被静默丢弃。如果要支持 MiniMax 的视频理解，需要单独适配 `video_url` 格式（跟 Gemini 的 `inline_data` 格式不同，不能直接复用）。
 
 ## 思考与输出长度
 

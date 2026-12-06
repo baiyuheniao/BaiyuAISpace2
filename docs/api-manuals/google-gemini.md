@@ -63,7 +63,7 @@ curl "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:s
 }
 ```
 
-Gemini 是本表里目前唯一同时支持图片和视频输入的服务商（代码里 `ChatMessage.videos` 字段目前也只有 google 分支会消费；其余 provider 会忽略视频附件，详见 `src-tauri/src/commands/llm.rs` 顶部的字段注释）。
+Gemini 是本表里目前唯一同时支持图片和视频输入的服务商（代码里 `ChatMessage.videos` 字段目前也只有 google 分支会消费；其余 provider 会忽略视频附件，详见 `src-tauri/src/llm/types.rs` 顶部的字段注释）。
 
 ## Context Caching (上下文缓存)
 
@@ -76,7 +76,7 @@ Gemini 2.5+ 模型的**隐式缓存 (implicit caching)** 是服务端默认自�
 - **Gemini 2.5 及更早**：`generationConfig.thinkingConfig.thinkingBudget`（整数 token 预算）。
 - **Gemini 3 及之后（含 4.x）**：`generationConfig.thinkingConfig.thinkingLevel`，REST 里是大写枚举 `MINIMAL / LOW / MEDIUM / HIGH / XHIGH`。官方明确写明「把 `thinkingLevel` 发给更早的模型会直接报错」，所以这两套配置**不能混发**，必须按模型代际分流。
 - `thinkingConfig.includeThoughts: true` 才会把思考摘要作为 `{"text": ..., "thought": true}` 的 part 返回；不打开就只能看到最终答案。
-- 代码实现见 `llm.rs` 的 `google_thinking_config`：模型名含 `gemini-3` / `gemini-4` 用 `thinkingLevel`，其余用 `thinkingBudget`，两套都带 `includeThoughts`；流式解析把 `thought: true` 的 part 当思考转发，不混进正文。
+- 代码实现见 `src-tauri/src/llm/provider.rs` 的 `google_thinking_config`：模型名含 `gemini-3` / `gemini-4` 用 `thinkingLevel`，其余用 `thinkingBudget`，两套都带 `includeThoughts`；流式解析把 `thought: true` 的 part 当思考转发，不混进正文。
 - 用户选「思考强度」时：3+/4 映射到 `thinkingLevel` 的 `LOW/MEDIUM/HIGH`；2.5 及更早映射到 `thinkingBudget` 的 2048 / 8192 / 24576（未选则沿用 HIGH / 8000，保持旧行为）。
 
 ## 结束原因（finishReason）

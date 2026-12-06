@@ -9,12 +9,12 @@ BaiyuAISpace2 后端对接了 15+ 家 LLM API 服务商。这类审计任务用�
 
 ## 代码位置
 
-- 核心对接代码：`src-tauri/src/commands/llm.rs`
-  - `PROVIDER_CONFIGS`（约 179 行）：全部服务商清单 = openai / anthropic /
+- 核心对接代码：`src-tauri/src/llm/`
+  - `provider.rs` 的 `PROVIDER_CONFIGS`：全部服务商清单 = openai / anthropic /
     google / azure / mistral / moonshot / zhipu / aliyun / baidu / doubao /
     deepseek / siliconflow / minimax / yi / local / custom。
     以代码里的这个常量为准，不要凭记忆列清单。
-  - `build_url`、请求体构造、流式解析都在同一文件，按 provider 名 grep。
+  - `build_url`、请求体构造（`request.rs`）、思考开关（`provider.rs`）、流式解析（`stream.rs`）、工具循环（`turn.rs`）各在一处，按 provider 名 grep 整个目录。
 - Embedding 服务商在 `src-tauri/src/knowledge_base/embedding.rs`（openai /
   zhipu / siliconflow），审计范围含 RAG 时一并核对。
 

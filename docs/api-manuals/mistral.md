@@ -61,7 +61,7 @@ curl https://api.mistral.ai/v1/chat/completions \
 
 Pixtral 系列（如 `pixtral-large-latest`）是 Mistral 的视觉模型。
 
-代码实现见 `src-tauri/src/commands/llm.rs` 的 `build_stream_request_body`，`provider == "mistral"` 时会走这个特殊分支，不套用其他厂商共用的 `{"url": ...}` 格式。
+代码实现见 `src-tauri/src/llm/request.rs` 的 `build_stream_request_body`，`provider == "mistral"` 时会走这个特殊分支，不套用其他厂商共用的 `{"url": ...}` 格式。
 
 ## 流式与用量统计
 

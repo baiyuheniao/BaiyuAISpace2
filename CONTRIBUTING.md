@@ -76,8 +76,9 @@ Rust 侧有单元测试（`cd src-tauri && cargo test`，当前 171 个用例，
 
 ### 后端结构速览
 
-- `src-tauri/src/commands/llm.rs` 是全部 15+ 家 LLM 服务商的对接层
-  （服务商清单在 `PROVIDER_CONFIGS`）。改任何服务商行为前，
+- `src-tauri/src/llm/` 是全部 15+ 家 LLM 服务商的对接层
+  （服务商清单在 `provider.rs` 的 `PROVIDER_CONFIGS`；请求体在 `request.rs`、
+  SSE 与流式读取在 `stream.rs`、工具循环在 `turn.rs`）。改任何服务商行为前，
   先读 `docs/api-manuals/` 里对应的 API 手册
 - 新增 Tauri command 需要在 `main.rs` 登记两处：`invoke_handler` 和（如有状态）`app.manage()`
 
