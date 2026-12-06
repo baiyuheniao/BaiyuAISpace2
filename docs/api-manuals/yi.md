@@ -11,6 +11,15 @@
 https://api.lingyiwanwu.com/v1/chat/completions
 ```
 
+## ⚠️ 服务状态：端点已下线（2026-12-06）
+
+实际探测结果：
+
+- `GET https://api.lingyiwanwu.com/v1/models` → **HTTP 410 Gone**
+- `POST https://api.lingyiwanwu.com/v1/chat/completions` → **HTTP 410 Gone**
+
+也就是说零一万物的这个 API 域名已经不再提供服务（官方没找到对应的退役公告，但接口层面已确认不可用）。本项目的 `yi` provider 目前发出去必然失败，用户在界面上选它只会看到请求错误。是否从服务商列表里移除、或改成别的入口，需要产品决策。
+
 ## 认证方式
 
 ```http
@@ -65,5 +74,6 @@ curl https://api.lingyiwanwu.com/v1/chat/completions \
 
 ## 更新日志
 
+- 2026-12-06: 探测确认 `api.lingyiwanwu.com` 已返回 410 Gone，记录该 provider 目前不可用
 - 2026-07-02: 补充图片输入格式（未找到官方原始示例 100% 确认，标注为待核实）
 - 2026-04-25: 初始文档

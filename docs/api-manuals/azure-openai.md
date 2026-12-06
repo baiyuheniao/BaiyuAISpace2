@@ -12,7 +12,13 @@
 https://{your-resource}.openai.azure.com/openai/deployments/{deployment-name}/chat/completions?api-version=2023-05-15
 ```
 
-## 认证方式
+## 认证方式（已核实）
+
+Azure OpenAI 用独立的 `api-key` 请求头，**不是** `Authorization: Bearer`。早期手册里"`PROVIDER_CONFIGS` 配的是 bearer、与文档不一致"的疑虑已经解决：`PROVIDER_CONFIGS` 的第三列现在写的是 `api_key`，`build_headers()` 对 azure 也走 `api-key` 分支。
+
+## api-version
+
+代码把 `api-version` 硬编码成 `2024-06-01`（`build_url` 的 azure 分支）。这个版本号不会自动跟随 Azure 的新特性：例如 `max_completion_tokens`、o 系列的推理参数都要更新的 api-version 才支持。目前没有做成用户可配置项。
 
 ```http
 api-key: YOUR_API_KEY
@@ -64,5 +70,6 @@ curl https://your-resource.openai.azure.com/openai/deployments/gpt-4o/chat/compl
 
 ## 更新日志
 
+- 2026-12-06: 核实认证头为 `api-key`（与代码一致）；补充硬编码 api-version 的限制说明
 - 2026-07-02: 补充图片输入格式；记录一处认证头疑似不一致的待核实点
 - 2026-04-25: 初始文档

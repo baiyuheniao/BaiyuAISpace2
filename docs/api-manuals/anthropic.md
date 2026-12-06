@@ -87,6 +87,23 @@ curl https://api.anthropic.com/v1/messages \
    - 不允许出现“空洞”：保留的块必须是原始序列里连续的一段。删中间某块会让它之后的块也失效；已经被删掉的块不要事后又加回来。
 5. **模型绑定：** 每个模型只读自己（以及固定的几个近亲模型）产出的思考块；读不了的块会被静默丢弃，不算错误。切模型时继续把整段历史（含思考块）发过去即可，别在客户端手动剥离。
 
+## Token 用量（流式）
+
+来源：https://platform.claude.com/docs/en/build-with-claude/streaming （2026-12-06 核对）。
+
+- `message_start` 的 `message.usage` 给出输入侧：`input_tokens` + `cache_creation_input_tokens` + `cache_read_input_tokens`（官方定义：输入总量 = 三者之和）。
+- `message_delta` 的 `usage.output_tokens` 是**累计输出**（不是增量）。
+- 代码在 `parse_usage_event` 里把两帧合并（`merge_usage`：输入相加、输出取最大值），所以界面上的 Claude token 计数现在是真实的；合并口径是「输入含缓存读写」，与 OpenAI 的 `prompt_tokens` 对齐。
+- 缓存读写 token 没有再单独展示（`TokenUsage` 只有三个字段），只计入输入总量。
+
+## 工具结果错误标记
+
+`tool_result` block 支持可选的 `is_error: true`，让模型知道这次工具执行失败并据此调整。当前代码只回传 `content`，没有带 `is_error`——工具报错时模型只能从文本内容自行判断。
+
+## 结束原因（stop_reason）
+
+`message.stop_reason`（流式在 `message_delta.delta.stop_reason`）现在会被读取：`max_tokens` / `model_context_window_exceeded` 提示被截断，`refusal` 提示模型拒答，`end_turn` / `stop_sequence` / `tool_use` 视为正常结束。
+
 ## 常用模型
 
 （模型名是用户在设置里自由填写的字符串，代码不做硬编码校验，以下仅为 2026-07 时点的当前主力型号，会持续变化）
@@ -98,6 +115,7 @@ curl https://api.anthropic.com/v1/messages \
 
 ## 更新日志
 
+- 2026-12-06: 补充流式 token 用量帧（message_start / message_delta、缓存读写 token）与 `tool_result.is_error` 缺口
 - 2026-09-25: 补充思考（adaptive / enabled 两套配置）与思考块回传（Preserved Thinking）规则：签名、工具轮次内必须回传、交错思考只回传第一段、前缀（system+tools+messages）约束与 `block_binding` beta 头
 
 - 2026-07-20: 更新常用模型列表为当前主力型号（原列表 claude-sonnet/opus-4-20250514 等已是旧代际）

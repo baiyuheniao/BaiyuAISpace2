@@ -342,6 +342,7 @@ fn main() {
             memory::memory_restore_snapshot,
             commands::llm::cancel_stream,
             commands::llm::supports_thinking,
+            commands::llm::supports_thinking_effort,
             // 检测最新版本(设置页手动检测按钮)
             commands::app_update::check_latest_releases,
             // 检测并安装 Beta 版更新(独立于稳定版 updater 端点)

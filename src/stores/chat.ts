@@ -104,6 +104,8 @@ interface StreamChunk {
   // 后端在块收齐时整块发一次，前端只负责原样存进消息，后续请求再原样回传。
   thinking_block?: unknown;
   done: boolean; // 是否完成
+  /** 本轮结束原因（finish_reason / stop_reason / finishReason 原文），只在终止块上出现 */
+  stop_reason?: string;
 }
 
 interface TokenUsageEvent {
@@ -188,6 +190,42 @@ function toolCallsFromDb(toolCalls: ToolCallInfo[] | null | undefined): ToolCall
 }
 
 /**
+ * 把服务商的结束原因翻译成用户能看懂的提示。
+ *
+ * 正常结束（stop / end_turn / STOP / tool_calls …）返回 null；只有「被输出上限
+ * 截断」「上下文超长」「被安全策略拦截 / 拒答」才需要提示——否则用户会把半截
+ * 回答当成模型本身的完整输出。
+ */
+function incompleteStopNotice(reason: string | undefined): string | null {
+  if (!reason) return null;
+  switch (reason.toUpperCase()) {
+    case "LENGTH":
+    case "MAX_TOKENS":
+      return "回答已达到模型输出上限，内容被截断。可以在设置里调大最大输出长度，或让模型分段继续。";
+    case "MODEL_CONTEXT_WINDOW_EXCEEDED":
+      return "上下文已超出模型窗口，回答被截断。建议压缩上下文或开启新会话。";
+    case "CONTINUATION":
+      return "本次生成未完成，回答被截断。";
+    case "CONTENT_FILTER":
+    case "REFUSAL":
+      return "模型拒绝继续生成这段内容，回答不完整。";
+    case "SAFETY":
+    case "BLOCKLIST":
+    case "PROHIBITED_CONTENT":
+    case "SPII":
+    case "RECITATION":
+    case "IMAGE_SAFETY":
+    case "IMAGE_PROHIBITED_CONTENT":
+    case "IMAGE_RECITATION":
+    case "ESCALATION":
+    case "PUP_LIMITED_DISABLED":
+      return "内容被服务商的安全策略拦截，回答未能完整生成。";
+    default:
+      return null;
+  }
+}
+
+/**
  * 数据库会话类型
  * 与后端数据库结构对应的会话类型 (snake_case 命名)
  */
@@ -267,6 +305,12 @@ export const useChatStore = defineStore("chat", () => {
 
   /** 是否启用思考模式 (Extended Thinking) */
   const thinkingEnabled = ref(false);
+
+  /**
+   * 思考强度："" = 不指定（沿用服务商默认档位）；否则 low / medium / high。
+   * 只有后端 `supports_thinking_effort` 为真时才显示并可发送。
+   */
+  const thinkingEffort = ref<"" | "low" | "medium" | "high">("");
 
   const toChatSession = (session: DbSession): ChatSession => ({
     id: session.id,
@@ -416,6 +460,12 @@ export const useChatStore = defineStore("chat", () => {
       // 处理流结束信号
       if (chunk.done) {
         console.log("[Stream] Stream done for session:", chunk.session_id);
+        // 被截断/被拦截的回复不能当成功：挂到消息上，随消息一起落库
+        const incomplete = incompleteStopNotice(chunk.stop_reason);
+        if (incomplete) {
+          reply.message.error = incomplete;
+          console.warn("[Stream] Incomplete reply, stop_reason:", chunk.stop_reason);
+        }
         currentStreamContent.value = "";
         reply.message.streaming = false;
         syncInFlightReply(reply.sessionId);
@@ -801,6 +851,7 @@ export const useChatStore = defineStore("chat", () => {
         activeSkillIds: activeSkillIds.value,
         enableSkillAutonomy: skillAutonomyEnabled.value,
         enableThinking: thinkingEnabled.value,
+        thinkingEffort: thinkingEffort.value || null,
         includeThinkingHistory: settings.includeThinkingHistory,
         maxTokens: config.maxTokens ?? null,
         retryCount: settings.retryCount,
@@ -1261,6 +1312,7 @@ export const useChatStore = defineStore("chat", () => {
     activeSkillIds,
     skillAutonomyEnabled,
     thinkingEnabled,
+    thinkingEffort,
 
     // 方法
     createSession, // 创建新会话

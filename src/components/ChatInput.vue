@@ -86,22 +86,56 @@ const sessionTokenCount = computed(() =>
 // ============ 思考模式支持 ============
 
 const thinkingSupported = ref(false);
+const effortSupported = ref(false);
+
+/** 档位选项：默认 = 不指定，沿用服务商自己的默认强度 */
+const effortOptions = [
+  { label: "默认", value: "" },
+  { label: "低", value: "low" },
+  { label: "中", value: "medium" },
+  { label: "高", value: "high" },
+];
+
 const refreshThinkingSupport = async () => {
-  const provider = settings.activeConfig?.provider;
-  if (!provider) {
+  const config = settings.activeConfig;
+  if (!config) {
     thinkingSupported.value = false;
+    effortSupported.value = false;
     return;
   }
   try {
-    thinkingSupported.value = await invoke<boolean>("supports_thinking", { provider });
+    thinkingSupported.value = await invoke<boolean>("supports_thinking", { provider: config.provider });
   } catch {
     thinkingSupported.value = false;
   }
-  // 切到不支持思考的服务商时，关掉遗留开关，避免状态悬空
+  try {
+    effortSupported.value = await invoke<boolean>("supports_thinking_effort", {
+      provider: config.provider,
+      model: config.model,
+    });
+  } catch {
+    effortSupported.value = false;
+  }
+  // 切到不支持的服务商/型号时，关掉遗留开关，避免状态悬空
   if (!thinkingSupported.value) chat.thinkingEnabled = false;
+  if (!effortSupported.value) chat.thinkingEffort = "";
 };
 
-watch(() => settings.activeConfigId, refreshThinkingSupport);
+/**
+ * 思考强度只在「确实会发出去」时显示：有思考开关的服务商要先开思考才有意义；
+ * OpenAI 的推理模型、MiniMax M4 没有开关，档位本身就是唯一的思考控制。
+ */
+const showEffort = computed(() => {
+  if (!effortSupported.value) return false;
+  return !thinkingSupported.value || chat.thinkingEnabled;
+});
+
+const handleEffortChange = (value: string | number | null) => {
+  chat.thinkingEffort =
+    value === "low" || value === "medium" || value === "high" ? value : "";
+};
+
+watch(() => [settings.activeConfigId, settings.activeConfig?.model], refreshThinkingSupport);
 
 // ============ 压缩上下文 ============
 
@@ -437,6 +471,25 @@ const getDocDisplayName = (name: string): string => {
             {{ chat.thinkingEnabled ? "关闭思考模式" : "开启思考模式" }}
           </n-tooltip>
 
+          <n-tooltip
+            v-if="showEffort"
+            class="input-tooltip"
+            placement="top"
+            :show-arrow="false"
+            :delay="150"
+          >
+            <template #trigger>
+              <n-select
+                :value="chat.thinkingEffort"
+                :options="effortOptions"
+                size="large"
+                class="effort-select"
+                @update:value="handleEffortChange"
+              />
+            </template>
+            思考强度（默认 = 沿用服务商设定）
+          </n-tooltip>
+
           <n-tooltip class="input-tooltip" placement="top" :show-arrow="false" :delay="150">
             <template #trigger>
               <n-button
@@ -616,6 +669,10 @@ const getDocDisplayName = (name: string): string => {
   display: flex;
   align-items: center;
   gap: 4px;
+}
+
+.effort-select {
+  width: 96px;
 }
 
 .api-selector-btn {
