@@ -1071,9 +1071,12 @@ fn build_stream_request_body(provider: &str, model: &str, messages: &[ChatMessag
             // 各家开启「保留思考」的额外请求参数（仅支持的服务商 + 开关打开时）
             if pass_thinking {
                 apply_thinking_passthrough_params(&mut body, provider, model);
+            } else {
+                // 默认开启思考的服务商：关闭时下发各自的关闭参数。
+                // 开了「回传历史思考」时不能覆盖厂商的保留式思考参数，否则同一个
+                // `thinking` 字段会自相矛盾（例如 GLM 的 clear_thinking=false）。
+                apply_thinking_switch(&mut body, provider, model, enable_thinking);
             }
-            // 默认开启思考的服务商：关闭时下发各自的关闭参数
-            apply_thinking_switch(&mut body, provider, model, enable_thinking);
 
             // 未设置时直接省略字段，而不是拿一个猜测值去顶替；这些 provider 并不
             // 强制要求这个字段，而一个写死的小数值会让所有没填这项的用户的长回复
@@ -3775,9 +3778,10 @@ fn build_run_turn_body(
             // 与聊天路径同款：各家开启「保留思考」的额外请求参数
             if pass_thinking {
                 apply_thinking_passthrough_params(&mut b, provider, model);
+            } else {
+                // 与聊天路径同款：关闭默认开启思考的模型（回传思考时不覆盖厂商参数）
+                apply_thinking_switch(&mut b, provider, model, enable_thinking);
             }
-            // 与聊天路径同款：关闭默认开启思考的模型
-            apply_thinking_switch(&mut b, provider, model, enable_thinking);
             b
         }
     }
@@ -4550,7 +4554,7 @@ mod provider_tool_calling_tests {
         assistant.thinking = Some("先算一下".to_string());
         let messages = vec![msg("user", "问题"), assistant, msg("user", "继续")];
 
-        for provider in ["deepseek", "moonshot", "zhipu", "aliyun", "local", "custom"] {
+        for provider in ["deepseek", "moonshot", "zhipu", "aliyun", "doubao", "local", "custom"] {
             let on = build_stream_request_body(provider, "test-model", &messages, &[], false, None, true);
             assert_eq!(on["messages"][1]["reasoning_content"], "先算一下", "{provider} 开启后应该回传 reasoning_content");
             let off = build_stream_request_body(provider, "test-model", &messages, &[], false, None, false);
@@ -4558,7 +4562,7 @@ mod provider_tool_calling_tests {
         }
 
         // 官方不支持这个用法的厂商（严格实现会拒收未知字段）一律不带
-        for provider in ["openai", "mistral", "siliconflow", "minimax", "doubao"] {
+        for provider in ["openai", "mistral", "siliconflow", "minimax"] {
             let body = build_stream_request_body(provider, "test-model", &messages, &[], false, None, true);
             assert!(body["messages"][1].get("reasoning_content").is_none(), "{provider} 不应该收到 reasoning_content");
         }
@@ -4873,12 +4877,13 @@ mod provider_tool_calling_tests {
         let body = build_run_turn_body("anthropic", "claude-3-5-sonnet", None, &native, &[], None, true, true);
         assert_eq!(body["thinking"]["type"], "enabled");
 
-        // OpenAI 系：各家开启保留思考的额外参数只在开关打开时发
+        // OpenAI 系：各家开启保留思考的额外参数只在回传开关打开时发
         let native = build_native_messages("zhipu", &messages, true);
         let body = build_run_turn_body("zhipu", "glm-5", None, &native, &[], None, false, true);
         assert_eq!(body["thinking"]["clear_thinking"], false);
+        // 两个开关都关着时要显式禁用：GLM-5 默认开启思考，不发参数等于继续思考
         let body = build_run_turn_body("zhipu", "glm-5", None, &native, &[], None, false, false);
-        assert!(body.get("thinking").is_none());
+        assert_eq!(body["thinking"]["type"], "disabled");
     }
 
     fn image_message() -> ChatMessage {
