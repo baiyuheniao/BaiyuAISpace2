@@ -15,7 +15,8 @@
  * - 全局状态管理 (DbState, KbState)
  * 
  * 模块依赖:
- * - commands: LLM、认证、MCP 相关命令
+ * - llm: LLM 聊天、流式调用与服务商适配
+ * - commands: MCP、本地模型、Skill 等命令
  * - db: SQLite 数据库操作
  * - knowledge_base: 知识库和向量检索
  * - secure_storage: API 密钥安全存储
@@ -25,6 +26,7 @@
 mod commands;
 mod db;
 mod knowledge_base;
+mod llm;
 mod scheduler;
 mod secure_storage;
 mod types;
@@ -33,7 +35,7 @@ mod workspace_smoke_test;
 mod memory;
 
 // 引入类型和函数
-use commands::llm::{ChatMessage, ChatSession};
+use llm::{ChatMessage, ChatSession};
 use db::{Database, DbState};
 use secure_storage::{delete_api_key, save_api_key};
 use knowledge_base::commands::{KbState, init_knowledge_base};
@@ -333,16 +335,16 @@ fn main() {
         // 注册命令处理器
         .invoke_handler(tauri::generate_handler![
             // LLM 相关命令
-            commands::llm::stream_message,
-            commands::llm::compact_chat_context,
+            llm::stream_message,
+            llm::compact_chat_context,
             memory::memory_overview,
             memory::memory_save_settings,
             memory::memory_forget_entries,
             memory::memory_review_entry,
             memory::memory_restore_snapshot,
-            commands::llm::cancel_stream,
-            commands::llm::supports_thinking,
-            commands::llm::supports_thinking_effort,
+            llm::cancel_stream,
+            llm::supports_thinking,
+            llm::supports_thinking_effort,
             // 检测最新版本(设置页手动检测按钮)
             commands::app_update::check_latest_releases,
             // 检测并安装 Beta 版更新(独立于稳定版 updater 端点)

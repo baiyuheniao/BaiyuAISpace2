@@ -5,7 +5,7 @@
 use super::db;
 use super::meeting::{self, MeetingCheckIn, MeetingConfig, MeetingHandle, MeetingsState};
 use super::types::*;
-use crate::commands::llm::{
+use crate::llm::{
     append_text_reply, append_tool_round, build_native_messages, build_skill_context,
     run_turn_with_cancel, supports_thinking_passthrough, ChatMessage, ImageAttachment,
     PendingToolCall, TurnOutcome, TurnResult, TurnThinking,
@@ -1396,11 +1396,11 @@ async fn process_agent_wake(
     // 服务器的 Agent（包括没配置过 MCP 的主 Agent）永远拿不到这两个内置工具。
     let memory_settings=memory_state.settings();
     if memory_settings.enabled && memory_settings.auto_compact {
-        if let Some(summary)=memory_state.compaction(&memory_context.session) { chat_history=crate::commands::llm::apply_context_compaction(chat_history,&summary); }
+        if let Some(summary)=memory_state.compaction(&memory_context.session) { chat_history=crate::llm::apply_context_compaction(chat_history,&summary); }
         let budget=if chat_history.len()>agent.history_limit.max(8) as usize {0} else {memory_settings.context_tokens};
-        if let Some(summary)=crate::commands::llm::auto_compact_messages(&agent.provider,&agent.model,&api_key,&agent.base_url,&chat_history,budget,cancel).await.map_err(|e|WorkspaceError::InvalidConfig(e.to_string()))? {
+        if let Some(summary)=crate::llm::auto_compact_messages(&agent.provider,&agent.model,&api_key,&agent.base_url,&chat_history,budget,cancel).await.map_err(|e|WorkspaceError::InvalidConfig(e.to_string()))? {
             memory_state.save_compaction(&memory_context.session,&summary).map_err(WorkspaceError::InvalidConfig)?;
-            chat_history=crate::commands::llm::apply_context_compaction(chat_history,&summary);
+            chat_history=crate::llm::apply_context_compaction(chat_history,&summary);
         }
         for message in chat_history.iter().filter(|m|m.role=="system") { system_prompt.push_str("\n\n"); system_prompt.push_str(&message.content); }
     }
@@ -1583,7 +1583,7 @@ async fn process_agent_wake(
                 // 截断/拦截的回复不能当正常收尾：把原因带到消息里，用户才知道
                 // 自己看到的是半截答案，而不是模型本来就这么短。
                 let text = match stop_reason.as_deref() {
-                    Some(reason) if crate::commands::llm::stop_reason_is_incomplete(Some(reason)) => {
+                    Some(reason) if crate::llm::stop_reason_is_incomplete(Some(reason)) => {
                         log::warn!(
                             "[workspace] Agent「{}」回复未正常结束: {}",
                             agent.name, reason
@@ -1591,7 +1591,7 @@ async fn process_agent_wake(
                         format!(
                             "{}\n\n（本轮回复未完整结束：{}）",
                             text.trim_end(),
-                            crate::commands::llm::stop_reason_notice(reason)
+                            crate::llm::stop_reason_notice(reason)
                         )
                     }
                     _ => text,
@@ -3399,7 +3399,7 @@ mod danger_classifier_tests {
 #[cfg(test)]
 mod forced_finalization_tests {
     use super::{raw_blocks_to_replay, require_forced_final_text};
-    use crate::commands::llm::{PendingToolCall, TurnOutcome, TurnResult, TurnThinking};
+    use crate::llm::{PendingToolCall, TurnOutcome, TurnResult, TurnThinking};
 
     #[test]
     fn accepts_non_empty_forced_final_text() {

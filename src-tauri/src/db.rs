@@ -18,7 +18,7 @@
  * - mcp_servers: MCP 服务器配置表
  */
 
-use crate::commands::llm::{ImageAttachment, VideoAttachment};
+use crate::llm::{ImageAttachment, VideoAttachment};
 use base64::Engine as _;
 use crate::types::{ChatMessage, ChatSession, ContextCompaction, MCPServer, MCPServerType, Skill};
 use keyring::Entry;
