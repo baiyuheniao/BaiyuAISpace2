@@ -325,8 +325,14 @@ BaiyuAISpace2/
 │   ├── secure_storage.rs       # API 密钥系统密钥链存储
 │   ├── types.rs                # 共享类型定义
 │   ├── workspace_smoke_test.rs # Agent Team 冒烟测试
+│   ├── llm/                    # LLM 对接领域（原 commands/llm.rs 按职责拆分）
+│   │   ├── provider.rs         # 服务商清单、思考开关/强度、请求头
+│   │   ├── request.rs          # 各服务商请求体构造与历史消息拼装
+│   │   ├── stream.rs           # SSE 解析、流式读取、重试
+│   │   ├── turn.rs             # 多轮工具调用循环
+│   │   ├── compact.rs          # 上下文压缩
+│   │   └── commands.rs         # Tauri 命令入口
 │   ├── commands/
-│   │   ├── llm.rs              # LLM 流式调用（多 provider、思考模式、工具循环、Prompt Caching）
 │   │   ├── mcp.rs              # MCP 服务器管理与工具调用
 │   │   ├── skills.rs           # Skill 存储 + 资源文件
 │   │   ├── importer.rs         # 迁移中心后端（导入外部 Agent 配置）
@@ -336,7 +342,7 @@ BaiyuAISpace2/
 │   │   ├── lmstudio.rs         # LM Studio 集成
 │   │   └── app_update.rs       # 应用内自动更新检测
 │   ├── workspace/              # Agent Team 后端
-│   │   ├── commands.rs         # Tauri 命令 + Agent 循环
+│   │   ├── commands/           # 按职责拆分：agent_loop / approvals / messaging / tools / worktree / state
 │   │   ├── meeting.rs          # 圆桌会议逻辑
 │   │   ├── db.rs
 │   │   └── types.rs

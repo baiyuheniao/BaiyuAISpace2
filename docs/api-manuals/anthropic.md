@@ -64,11 +64,11 @@ curl https://api.anthropic.com/v1/messages \
 
 ## Prompt Caching (提示缓存)
 
-在 content block 上加 `cache_control: {"type": "ephemeral"}` 即可，不需要额外的 beta 请求头（已转正）。最多 4 个显式缓存断点，`system` 和 `messages` 历史都能用。对多轮对话，最佳实践是把断点放在"最新一条消息之前的最后一条"上，这样每轮只需为新增内容重新计费。默认 5 分钟 TTL，`ttl: "1h"` 可选但按 2 倍基础输入价计费。代码实现见 `src-tauri/src/commands/llm.rs` 的 `build_stream_request_body` anthropic 分支。
+在 content block 上加 `cache_control: {"type": "ephemeral"}` 即可，不需要额外的 beta 请求头（已转正）。最多 4 个显式缓存断点，`system` 和 `messages` 历史都能用。对多轮对话，最佳实践是把断点放在"最新一条消息之前的最后一条"上，这样每轮只需为新增内容重新计费。默认 5 分钟 TTL，`ttl: "1h"` 可选但按 2 倍基础输入价计费。代码实现见 `src-tauri/src/llm/request.rs` 的 `build_stream_request_body` anthropic 分支。
 
 ## 思考（Extended Thinking）与思考块回传（Preserved Thinking）
 
-来源：https://platform.claude.com/docs/en/docs/build-with-claude/thinking、.../preserved-thinking（2026-09-25 核对）。代码实现见 `src-tauri/src/commands/llm.rs` 的 `anthropic_thinking_config` / `anthropic_assistant_blocks`。
+来源：https://platform.claude.com/docs/en/docs/build-with-claude/thinking、.../preserved-thinking（2026-09-25 核对）。代码实现见 `src-tauri/src/llm/provider.rs` 的 `anthropic_thinking_config` / `src-tauri/src/llm/request.rs` 的 `anthropic_assistant_blocks`。
 
 思考配置随模型代际分两套，不能混用：
 

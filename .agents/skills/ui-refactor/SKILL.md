@@ -54,7 +54,7 @@ KB/MCP/Skill 这类"既有状态又有操作"的功能，**不要两处入口**�
 ### 后端能力判断，前端别硬猜
 
 - **思考按钮**：不按前端写死 provider 名单，走后端 `supports_thinking(provider)`
-  命令（与请求构造同在 `llm.rs`，保证同步不漂）。前端在配置切换时查一次；
+  命令（与请求构造同在 `llm/request.rs`，保证同步不漂）。前端在配置切换时查一次；
   不支持就隐藏按钮 + 关掉遗留的 `thinkingEnabled`。
 - **图片本地展示**：`read_image_as_data_url` 读成 data URL，避免为头像扩充 asset
   协议/fs 权限这类安全面。
