@@ -173,6 +173,10 @@ pub struct SendMessageRequest {
     /// 只对官方支持思考回传的服务商生效（见 supports_thinking_passthrough）。
     #[serde(default)]
     pub include_thinking_history: bool,
+    /// 思考强度（"low" / "medium" / "high"）。None = 不指定，沿用服务商默认档位。
+    /// 只有各家官方文档明确提供强度字段的服务商才会用到它（见 apply_reasoning_effort）。
+    #[serde(default)]
+    pub thinking_effort: Option<String>,
     /// 最大输出 token 数（None 时使用默认值: 普通模式 4096, 思考模式 16000）
     #[serde(default)]
     pub max_tokens: Option<u32>,
@@ -270,6 +274,10 @@ pub struct StreamChunk {
     /// signature 会被判为非法块。非 Anthropic 服务商恒为 None。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_block: Option<serde_json::Value>,
+    /// 本轮结束原因（`finish_reason` / `stop_reason` / `finishReason` 原文），
+    /// 只在终止块上携带。前端据此判断回复是否被截断或拦截。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -340,7 +348,9 @@ const PROVIDER_CONFIGS: &[(&str, &str, &str)] = &[
     ("doubao", "https://ark.cn-beijing.volces.com/api/v3/chat/completions", "bearer"),
     ("deepseek", "https://api.deepseek.com/v1/chat/completions", "bearer"),
     ("siliconflow", "https://api.siliconflow.cn/v1/chat/completions", "bearer"),
-    ("minimax", "https://api.minimax.io/v1/text/chatcompletion_v2", "bearer"),
+    // MiniMax 已下线旧的 /v1/text/chatcompletion_v2，官方文档现在只提供
+    // OpenAI 兼容的 /v1/chat/completions（另有 /v1/messages 与 /v1/responses）。
+    ("minimax", "https://api.minimax.io/v1/chat/completions", "bearer"),
     ("yi", "https://api.lingyiwanwu.com/v1/chat/completions", "bearer"),
     ("local", "", "none"),
     ("custom", "", "bearer"),
@@ -407,13 +417,39 @@ fn build_url(provider: &str, base_url: &str, model: &str, streaming: bool) -> St
 ///
 /// - anthropic / google：发送 thinking 配置
 /// - siliconflow：发送 enable_thinking + thinking_budget
+/// - aliyun / zhipu / doubao / moonshot：新一代模型默认开启思考，关闭时发送
+///   各自厂商的关闭参数（见 `apply_thinking_switch`）
+/// - deepseek：V4 系默认开启思考，关闭时发送 thinking.type=disabled
 /// - local / custom / openclaw：关掉时发送 reasoning_effort=none（关思考生效）
 #[tauri::command]
 pub fn supports_thinking(provider: String) -> bool {
+    provider_has_thinking_switch(&provider)
+}
+
+/// 这家服务商在界面上是否有「思考开/关」按钮。`apply_reasoning_effort` 用它
+/// 判断：有开关且关着时，强度参数没有意义（此时会发 thinking=disabled）。
+pub(crate) fn provider_has_thinking_switch(provider: &str) -> bool {
     matches!(
-        provider.as_str(),
-        "anthropic" | "google" | "siliconflow" | "local" | "custom" | "openclaw"
+        provider,
+        "anthropic"
+            | "google"
+            | "siliconflow"
+            | "aliyun"
+            | "zhipu"
+            | "doubao"
+            | "moonshot"
+            | "deepseek"
+            | "local"
+            | "custom"
+            | "openclaw"
     )
+}
+
+/// 前端据此决定要不要显示「思考强度」档位选择。必须与
+/// `apply_reasoning_effort` 的分支保持同步，否则会出现「能选但没发」的空操作。
+#[tauri::command]
+pub fn supports_thinking_effort(provider: String, model: String) -> bool {
+    provider_supports_effort(&provider, &model)
 }
 
 /// 官方文档确认支持「历史思考内容回传」（Preserved Thinking）的服务商名单。
@@ -429,14 +465,23 @@ pub fn supports_thinking(provider: String) -> bool {
 /// - aliyun：Qwen3.6+ 用 `preserve_thinking: true` 读取历史 reasoning_content；
 /// - zhipu：`thinking.clear_thinking: false` 开启保留式思考，历史 reasoning_content
 ///   需原样回传（交错思考 + 工具时强制）；
+/// - doubao：方舟文档明确要求多轮对话保留历史 `reasoning_content`，由模型
+///   自行判断是否纳入推理输入；
 /// - local / custom / openclaw：自托管服务，额外字段会被透传或静默忽略。
-/// 明确不支持的不在此列（如 DeepSeek 以外的多数 OpenAI 兼容实现、Mistral
-/// 会拒收未知字段、Google/OpenAI/Azure 无此概念）——对这些服务商即使开关
-/// 打开也不会回传。
+/// 明确不支持的不在此列（如 Mistral 会拒收未知字段、Google/OpenAI/Azure
+/// 无此概念）——对这些服务商即使开关打开也不会回传。
 pub(crate) fn supports_thinking_passthrough(provider: &str) -> bool {
     matches!(
         provider,
-        "anthropic" | "moonshot" | "deepseek" | "aliyun" | "zhipu" | "local" | "custom" | "openclaw"
+        "anthropic"
+            | "moonshot"
+            | "deepseek"
+            | "aliyun"
+            | "zhipu"
+            | "doubao"
+            | "local"
+            | "custom"
+            | "openclaw"
     )
 }
 
@@ -569,6 +614,219 @@ fn apply_thinking_passthrough_params(
             body["thinking"] = serde_json::json!({ "type": "enabled", "keep": "all" });
         }
         _ => {}
+    }
+}
+
+/// 用户「思考模式」开关落到请求里。
+///
+/// 这几家的新一代模型默认就开着思考，所以真正需要下发的是**关闭**；打开时
+/// 什么都不发，让模型用默认档位——这样既不会给不支持该字段的老模型塞未知
+/// 字段，也不用去猜每一代模型的默认行为。
+fn apply_thinking_switch(
+    body: &mut serde_json::Value,
+    provider: &str,
+    model: &str,
+    enable_thinking: bool,
+) {
+    if enable_thinking {
+        return;
+    }
+    match provider {
+        "aliyun" => body["enable_thinking"] = serde_json::json!(false),
+        // 智谱只有 4.5 及之后（含 glm-5）接受 `thinking` 字段，老的 glm-4
+        // 收到未知参数会直接报参数错误，所以按型号收窄。
+        "zhipu"
+            if model.contains("glm-4.5") || model.contains("glm-4.6") || model.contains("glm-5") =>
+        {
+            body["thinking"] = serde_json::json!({ "type": "disabled" })
+        }
+        // 豆包：方舟当前文生文模型都支持 thinking.type
+        "doubao" => body["thinking"] = serde_json::json!({ "type": "disabled" }),
+        "moonshot" => {
+            // k3 系列不接受 thinking 参数（改用 reasoning_effort 调档），
+            // k2.7-code 接受 thinking 但拒绝 disabled（它只能思考）。
+            let always_thinking = model.contains("k3") || model.contains("k2.7-code");
+            if !always_thinking {
+                body["thinking"] = serde_json::json!({ "type": "disabled" });
+            }
+        }
+        // DeepSeek：只有 V4 系（deepseek-flash / deepseek-v4-pro）有这个开关，
+        // 老的 deepseek-chat / deepseek-reasoner 不接受。
+        "deepseek" if is_deepseek_thinking_model(model) => {
+            body["thinking"] = serde_json::json!({ "type": "disabled" })
+        }
+        _ => {}
+    }
+}
+
+/// 写入输出上限。OpenAI 自 o 系列起改用 `max_completion_tokens`，推理模型
+/// 收到 `max_tokens` 会被直接拒绝；其余 OpenAI 兼容服务商仍然只认
+/// `max_tokens`，所以按 provider 分流。
+fn apply_max_tokens(body: &mut serde_json::Value, provider: &str, max_tokens: Option<u32>) {
+    let Some(v) = max_tokens else { return };
+    if provider == "openai" {
+        body["max_completion_tokens"] = serde_json::json!(v);
+    } else {
+        body["max_tokens"] = serde_json::json!(v);
+    }
+}
+
+/// 界面只提供三档强度（低/中/高），各服务商的枚举并不一样，这里统一按官方
+/// 文档映射；厂商只认 low/high 的，medium 折到 high（官方文档自己的映射也是
+/// 这个方向）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ThinkingEffort {
+    Low,
+    Medium,
+    High,
+}
+
+impl ThinkingEffort {
+    fn parse(value: &str) -> Option<Self> {
+        match value.to_ascii_lowercase().as_str() {
+            "low" | "minimal" => Some(Self::Low),
+            "medium" => Some(Self::Medium),
+            "high" | "xhigh" | "max" => Some(Self::High),
+            _ => None,
+        }
+    }
+
+    fn as_fine(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+
+    fn as_coarse(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium | Self::High => "high",
+        }
+    }
+
+    fn as_gemini_level(self) -> &'static str {
+        match self {
+            Self::Low => "LOW",
+            Self::Medium => "MEDIUM",
+            Self::High => "HIGH",
+        }
+    }
+
+    /// Gemini 2.5 及更早只有 token 预算，没有档位，这里给三档一个可读的预算。
+    fn as_gemini_budget(self) -> u32 {
+        match self {
+            Self::Low => 2048,
+            Self::Medium => 8192,
+            Self::High => 24576,
+        }
+    }
+}
+
+fn is_openai_reasoning_model(model: &str) -> bool {
+    let m = model.to_ascii_lowercase();
+    m.starts_with("o1")
+        || m.starts_with("o3")
+        || m.starts_with("o4")
+        || m.starts_with("gpt-5")
+        || m.starts_with("gpt-6")
+        || m.contains("codex")
+}
+
+/// DeepSeek 当前官方文档只列了 V4 系（`deepseek-flash` / `deepseek-v4-pro`）；
+/// 老的 `deepseek-chat` / `deepseek-reasoner` 不接受新的思考参数。
+fn is_deepseek_thinking_model(model: &str) -> bool {
+    let m = model.to_ascii_lowercase();
+    m.contains("v4") || m.contains("flash")
+}
+
+fn is_zhipu_effort_model(model: &str) -> bool {
+    model.to_ascii_lowercase().contains("glm-5")
+}
+
+/// MiniMax-M3 官方明确忽略 `reasoning_effort`；M4 / M3.1-Flash 支持。
+fn is_minimax_effort_model(model: &str) -> bool {
+    let m = model.to_ascii_lowercase();
+    m.contains("m4") || m.contains("m3.1") || m.contains("flash")
+}
+
+/// 这家服务商 + 这个型号是否接受「思考强度」参数。与
+/// `apply_reasoning_effort` 里的分支保持同步，前端据此决定要不要显示档位选择。
+pub fn provider_supports_effort(provider: &str, model: &str) -> bool {
+    match provider {
+        "openai" => is_openai_reasoning_model(model),
+        "deepseek" => is_deepseek_thinking_model(model),
+        "moonshot" => model.to_ascii_lowercase().contains("k3"),
+        "zhipu" => is_zhipu_effort_model(model),
+        "doubao" => true,
+        "minimax" => is_minimax_effort_model(model),
+        "google" | "local" | "custom" | "openclaw" => true,
+        _ => false,
+    }
+}
+
+/// 把界面的思考强度落到请求里。只有文档明确支持的字段才会发；不支持的
+/// 服务商宁可什么都不发，也不去赌它对未知字段的宽容度。
+fn apply_reasoning_effort(
+    body: &mut serde_json::Value,
+    provider: &str,
+    model: &str,
+    enable_thinking: bool,
+    effort: Option<&str>,
+) {
+    let Some(effort) = effort.and_then(ThinkingEffort::parse) else {
+        return;
+    };
+    if !provider_supports_effort(provider, model) {
+        return;
+    }
+    // 思考开关关着时，这几家会收到 thinking=disabled，再发强度没有意义。
+    // 没有开关的服务商（OpenAI 推理模型、MiniMax M4）档位就是唯一的思考控制，
+    // 不受此限。
+    if !enable_thinking && provider_has_thinking_switch(provider) {
+        return;
+    }
+    match provider {
+        "google" => {
+            body["generationConfig"]["thinkingConfig"] = google_thinking_config(model, Some(effort));
+        }
+        "deepseek" | "moonshot" | "zhipu" => {
+            body["reasoning_effort"] = serde_json::json!(effort.as_coarse())
+        }
+        "openai" | "doubao" | "minimax" | "local" | "custom" | "openclaw" => {
+            body["reasoning_effort"] = serde_json::json!(effort.as_fine())
+        }
+        _ => {}
+    }
+}
+
+/// OpenAI 的提示词缓存路由键：同一会话固定一个值，缓存命中率更稳。官方说明
+/// 它取代了旧的 `user` 字段。只对 OpenAI 发——其他兼容服务商对未知字段的
+/// 容忍度参差不齐。
+fn apply_prompt_cache_key(body: &mut serde_json::Value, provider: &str, session_id: &str) {
+    if provider == "openai" && !session_id.is_empty() {
+        body["prompt_cache_key"] = serde_json::json!(session_id);
+    }
+}
+
+/// Gemini 的思考配置。
+///
+/// Gemini 3 及之后（含 4.x）用 `thinkingLevel`（REST 里是大写枚举
+/// MINIMAL/LOW/MEDIUM/HIGH/XHIGH），官方明确说明把它发给更早的模型会直接报
+/// 错；2.5 及更早则仍然用 `thinkingBudget`。`includeThoughts` 让模型把思考
+/// 摘要作为 `thought: true` 的 part 一起返回，不开就只能看到最终答案。
+fn google_thinking_config(model: &str, effort: Option<ThinkingEffort>) -> serde_json::Value {
+    let uses_level = model.contains("gemini-3") || model.contains("gemini-4");
+    match (uses_level, effort) {
+        (true, Some(level)) => {
+            serde_json::json!({ "thinkingLevel": level.as_gemini_level(), "includeThoughts": true })
+        }
+        (true, None) => serde_json::json!({ "thinkingLevel": "HIGH", "includeThoughts": true }),
+        (false, Some(level)) => {
+            serde_json::json!({ "thinkingBudget": level.as_gemini_budget(), "includeThoughts": true })
+        }
+        (false, None) => serde_json::json!({ "thinkingBudget": 8000, "includeThoughts": true }),
     }
 }
 
@@ -726,8 +984,7 @@ fn build_stream_request_body(provider: &str, model: &str, messages: &[ChatMessag
                 generation_config["maxOutputTokens"] = serde_json::json!(v);
             }
             if enable_thinking {
-                // Gemini 2.5 系列用 thinkingBudget；3.x 系列用的是 thinkingLevel
-                generation_config["thinkingConfig"] = serde_json::json!({"thinkingBudget": 8000});
+                generation_config["thinkingConfig"] = google_thinking_config(model, None);
             }
 
             let mut body = serde_json::json!({
@@ -804,20 +1061,27 @@ fn build_stream_request_body(provider: &str, model: &str, messages: &[ChatMessag
                 "model": model,
                 "messages": msgs,
                 "stream": true,
-                "stream_options": { "include_usage": true },
             });
+            // Mistral 的 Chat Completions 文档里没有 `stream_options` 字段，
+            // 而它对未知字段很严格，所以只在确认支持的服务商上请求用量统计。
+            if provider != "mistral" {
+                body["stream_options"] = serde_json::json!({ "include_usage": true });
+            }
 
             // 各家开启「保留思考」的额外请求参数（仅支持的服务商 + 开关打开时）
             if pass_thinking {
                 apply_thinking_passthrough_params(&mut body, provider, model);
+            } else {
+                // 默认开启思考的服务商：关闭时下发各自的关闭参数。
+                // 开了「回传历史思考」时不能覆盖厂商的保留式思考参数，否则同一个
+                // `thinking` 字段会自相矛盾（例如 GLM 的 clear_thinking=false）。
+                apply_thinking_switch(&mut body, provider, model, enable_thinking);
             }
 
             // 未设置时直接省略字段，而不是拿一个猜测值去顶替；这些 provider 并不
             // 强制要求这个字段，而一个写死的小数值会让所有没填这项的用户的长回复
             // 被悄悄截断。
-            if let Some(v) = max_tokens {
-                body["max_tokens"] = serde_json::json!(v);
-            }
+            apply_max_tokens(&mut body, provider, max_tokens);
 
             // SiliconFlow 的推理开关默认是开启的。关闭时也必须显式传 false，
             // 否则 Qwen3.5 会只返回 reasoning_content，压缩等只需要正文的调用会失败。
@@ -1185,6 +1449,7 @@ fn parse_sse_line(provider: &str, line: &str) -> Option<StreamContent> {
 
             let mut tool_deltas = Vec::new();
             let mut text_acc = String::new();
+            let mut thought_acc = String::new();
             for (i, part) in parts.iter().enumerate() {
                 if let Some(call) = part.get("functionCall") {
                     let name = call.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
@@ -1196,7 +1461,13 @@ fn parse_sse_line(provider: &str, line: &str) -> Option<StreamContent> {
                         arguments_fragment: Some(args.to_string()),
                     });
                 } else if let Some(text) = part.get("text").and_then(|t| t.as_str()) {
-                    text_acc.push_str(text);
+                    // includeThoughts 打开后，思考摘要是带 `thought: true` 的
+                    // part——必须单独当成思考转发，混进正文会污染回答。
+                    if part.get("thought").and_then(|v| v.as_bool()).unwrap_or(false) {
+                        thought_acc.push_str(text);
+                    } else {
+                        text_acc.push_str(text);
+                    }
                 }
             }
 
@@ -1204,6 +1475,8 @@ fn parse_sse_line(provider: &str, line: &str) -> Option<StreamContent> {
                 Some(StreamContent::ToolCallDeltas(tool_deltas))
             } else if !text_acc.is_empty() {
                 Some(StreamContent::Text(text_acc))
+            } else if !thought_acc.is_empty() {
+                Some(StreamContent::Thinking(thought_acc))
             } else {
                 None
             }
@@ -1388,6 +1661,171 @@ fn parse_openai_usage(json: &serde_json::Value) -> Option<TokenUsage> {
     })
 }
 
+/// 从 SSE 事件里取出 token 用量（Anthropic / Gemini）。
+///
+/// OpenAI 形状的用量在 `parse_sse_line` 里处理；这两家则不能那么做：
+/// Anthropic 的 `message_start` / `message_delta` 只带用量、不带内容，而 Gemini
+/// 的 `usageMetadata` 往往和最后一段正文出现在同一帧里——如果让用量解析去
+/// 「抢占」这一帧，最后一段正文就丢了。所以单独走一条旁路。
+fn parse_usage_event(provider: &str, line: &str) -> Option<TokenUsage> {
+    let data = line.strip_prefix("data: ")?;
+    if data == "[DONE]" {
+        return None;
+    }
+    let json: serde_json::Value = serde_json::from_str(data).ok()?;
+    match provider {
+        "anthropic" => match json.get("type").and_then(|t| t.as_str())? {
+            // message_start 给出输入侧用量（含缓存读写），message_delta 给出
+            // 截至当时的累计输出用量，两者合起来才是这次请求的总量。
+            "message_start" => {
+                let usage = json.get("message")?.get("usage")?;
+                Some(TokenUsage {
+                    prompt_tokens: anthropic_input_tokens(usage),
+                    completion_tokens: usage
+                        .get("output_tokens")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0),
+                    total_tokens: 0,
+                })
+            }
+            "message_delta" => Some(TokenUsage {
+                prompt_tokens: 0,
+                completion_tokens: json
+                    .get("usage")?
+                    .get("output_tokens")
+                    .and_then(|v| v.as_u64())?,
+                total_tokens: 0,
+            }),
+            _ => None,
+        },
+        "google" => {
+            let meta = json.get("usageMetadata")?;
+            let prompt = meta.get("promptTokenCount").and_then(|v| v.as_u64())?;
+            let completion = meta
+                .get("candidatesTokenCount")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            Some(TokenUsage {
+                prompt_tokens: prompt,
+                completion_tokens: completion,
+                total_tokens: meta
+                    .get("totalTokenCount")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(prompt + completion),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// 从 SSE 事件里取出本轮停止原因。
+///
+/// 三家字段名与位置都不同，而且都可能和内容同帧到达，所以和用量一样走旁路：
+/// - OpenAI：`choices[].finish_reason`（中间块是 null，只有最后一块有值）
+/// - Anthropic：`message_delta.delta.stop_reason`
+/// - Gemini：`candidates[].finishReason`
+fn parse_stop_reason(provider: &str, line: &str) -> Option<String> {
+    let data = line.strip_prefix("data: ")?;
+    if data == "[DONE]" {
+        return None;
+    }
+    let json: serde_json::Value = serde_json::from_str(data).ok()?;
+    let reason = match provider {
+        "anthropic" => {
+            if json.get("type").and_then(|t| t.as_str()) != Some("message_delta") {
+                return None;
+            }
+            json.get("delta")?.get("stop_reason")
+        }
+        "google" => json
+            .get("candidates")
+            .and_then(|c| c.as_array())?
+            .first()?
+            .get("finishReason"),
+        _ => json
+            .get("choices")
+            .and_then(|c| c.as_array())?
+            .first()?
+            .get("finish_reason"),
+    }?;
+    reason
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+}
+
+/// 停止原因是否意味着「这一轮没正常结束」：达到输出上限、上下文超长、被安全
+/// 策略拦截，或模型拒答。这些情况下正文即使看起来完整，也不该当作正常收尾。
+pub(crate) fn stop_reason_is_incomplete(reason: Option<&str>) -> bool {
+    matches!(
+        reason.map(|r| r.to_ascii_uppercase()).as_deref(),
+        Some(
+            "LENGTH"
+                | "MAX_TOKENS"
+                | "MODEL_CONTEXT_WINDOW_EXCEEDED"
+                | "CONTINUATION"
+                | "CONTENT_FILTER"
+                | "REFUSAL"
+                | "SAFETY"
+                | "RECITATION"
+                | "BLOCKLIST"
+                | "PROHIBITED_CONTENT"
+                | "SPII"
+                | "IMAGE_SAFETY"
+                | "IMAGE_PROHIBITED_CONTENT"
+                | "IMAGE_RECITATION"
+                | "ESCALATION"
+                | "PUP_LIMITED_DISABLED"
+        )
+    )
+}
+
+/// 把停止原因友好化显示
+pub(crate) fn stop_reason_notice(reason: &str) -> String {
+    match reason.to_ascii_uppercase().as_str() {
+        "LENGTH" | "MAX_TOKENS" => "已达到模型输出上限，回答被截断".to_string(),
+        "MODEL_CONTEXT_WINDOW_EXCEEDED" => "上下文超出模型窗口，回答被截断".to_string(),
+        "CONTINUATION" => "本次生成未完成，回答被截断".to_string(),
+        "CONTENT_FILTER" | "REFUSAL" => "模型拒绝继续生成这段内容".to_string(),
+        "SAFETY" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII" | "RECITATION"
+        | "IMAGE_SAFETY" | "IMAGE_PROHIBITED_CONTENT" | "IMAGE_RECITATION" | "ESCALATION"
+        | "PUP_LIMITED_DISABLED" => "内容被服务商的安全策略拦截".to_string(),
+        other => format!("模型未正常结束（{}）", other),
+    }
+}
+
+/// Anthropic 的输入 token 总数 = input_tokens + 缓存写入 + 缓存读取（官方对
+/// `usage` 的定义，缓存部分单独计费但同属输入）。
+fn anthropic_input_tokens(usage: &serde_json::Value) -> u64 {
+    [
+        "input_tokens",
+        "cache_creation_input_tokens",
+        "cache_read_input_tokens",
+    ]
+    .iter()
+    .filter_map(|key| usage.get(*key).and_then(|v| v.as_u64()))
+    .sum()
+}
+
+/// 合并 Anthropic 分两帧到达的用量：输入相加，输出取累计最大值（message_delta
+/// 给的是累计值，不是增量）。`total_tokens` 由两者相加得出。
+fn merge_usage(total: &mut Option<TokenUsage>, usage: TokenUsage) {
+    match total {
+        Some(sum) => {
+            sum.prompt_tokens += usage.prompt_tokens;
+            sum.completion_tokens = sum.completion_tokens.max(usage.completion_tokens);
+            sum.total_tokens = sum.prompt_tokens + sum.completion_tokens;
+        }
+        None => {
+            *total = Some(TokenUsage {
+                prompt_tokens: usage.prompt_tokens,
+                completion_tokens: usage.completion_tokens,
+                total_tokens: usage.prompt_tokens + usage.completion_tokens,
+            })
+        }
+    }
+}
+
 /// 流式工具调用的一个片段，以 `index` 为键。`id`/`name` 只出现在某个 index
 /// 的第一个片段里；`arguments_fragment` 必须把同一个 index 下的所有片段
 /// 依次拼接起来。
@@ -1437,6 +1875,10 @@ struct StreamedTurn {
     saw_thinking: bool,
     /// Anthropic 已收齐的思考块（原始内容和签名），仅用于工具续写时回传。
     thinking_blocks: Vec<serde_json::Value>,
+    /// 服务端给出的停止原因原文（OpenAI 的 `finish_reason`、Anthropic 的
+    /// `stop_reason`、Gemini 的 `finishReason`）。用来判断这次回复是正常结束
+    /// 还是被输出上限/安全策略截断。
+    stop_reason: Option<String>,
 }
 
 #[derive(Debug)]
@@ -1511,6 +1953,19 @@ fn apply_sse_line(
     thinking_acc: &mut ThinkingBlockAccumulator,
     on_delta: &mut (dyn FnMut(TurnDelta) + Send),
 ) -> bool {
+    // 用量旁路：Anthropic / Gemini 的用量事件可能在内容帧之外（也可能与最后
+    // 一段正文同帧），所以先单独取一次，再照常解析内容。
+    if let Some(usage) = parse_usage_event(provider, line) {
+        if provider == "anthropic" {
+            merge_usage(&mut turn.usage, usage);
+        } else {
+            turn.usage = Some(usage);
+        }
+    }
+    // 停止原因同样是旁路：OpenAI 的最后一块常带空 delta，Gemini 则和正文同帧。
+    if let Some(reason) = parse_stop_reason(provider, line) {
+        turn.stop_reason = Some(reason);
+    }
     match parse_sse_line(provider, line) {
         Some(StreamContent::Text(text)) => {
             turn.text.push_str(&text);
@@ -1646,6 +2101,26 @@ fn emit_stream_chunk(app_handle: &AppHandle, request: &SendMessageRequest, messa
         is_thinking,
         done,
         thinking_block: None,
+        stop_reason: None,
+    });
+}
+
+/// 发出终止块。`stop_reason` 只有在这里才有意义——前端据此提示「回复被截断」
+/// 或「被安全策略拦截」，而不是把半截回答当成功。
+fn emit_stream_done(
+    app_handle: &AppHandle,
+    request: &SendMessageRequest,
+    message_id: &str,
+    stop_reason: Option<String>,
+) {
+    let _ = app_handle.emit("stream-chunk", StreamChunk {
+        session_id: request.session_id.clone(),
+        message_id: message_id.to_string(),
+        content: String::new(),
+        is_thinking: false,
+        done: true,
+        thinking_block: None,
+        stop_reason,
     });
 }
 
@@ -1793,6 +2268,7 @@ fn emit_thinking_block(
         is_thinking: false,
         done: false,
         thinking_block: Some(block.clone()),
+        stop_reason: None,
     });
     if record_in_turn {
         turn_blocks.push(block);
@@ -1964,6 +2440,15 @@ pub async fn stream_message(
 
     let mut body = build_stream_request_body(&request.provider, &request.model, &effective_messages, &mcp_tools, request.enable_thinking, request.max_tokens, request.include_thinking_history);
     append_skill_tools(&mut body, &request.provider, &autonomous_skills);
+    // OpenAI 的缓存路由键 + 各家的思考强度：都只对官方支持的服务商生效
+    apply_prompt_cache_key(&mut body, &request.provider, &request.session_id);
+    apply_reasoning_effort(
+        &mut body,
+        &request.provider,
+        &request.model,
+        request.enable_thinking,
+        request.thinking_effort.as_deref(),
+    );
     let mut headers = build_headers(&request.provider, &api_key);
     // 思考块回传必须带上对应的 Anthropic beta 头（见 apply_anthropic_thinking_beta）
     apply_anthropic_thinking_beta(
@@ -2322,7 +2807,7 @@ async fn finalize_turn(
             enforce_round_tool_budget(&mut rounds);
         }
 
-        let body = build_continuation_body_with_thinking(
+        let mut body = build_continuation_body_with_thinking(
             &request.provider,
             &request.model,
             effective_messages,
@@ -2334,6 +2819,14 @@ async fn finalize_turn(
             request.enable_thinking,
             force_final,
             request.include_thinking_history,
+        );
+        apply_prompt_cache_key(&mut body, &request.provider, &request.session_id);
+        apply_reasoning_effort(
+            &mut body,
+            &request.provider,
+            &request.model,
+            request.enable_thinking,
+            request.thinking_effort.as_deref(),
         );
         match stream_turn(app_handle, request, message_id, &url, &body, api_key, cancel_token, emitted_text).await {
             Ok(StreamedTurnEnd::Finished(next)) => {
@@ -2359,6 +2852,13 @@ async fn finalize_turn(
         if turn.tool_calls.is_empty() {
             // 最终回答。既没有正文、也没有思考，说明模型什么都没给出来。
             if turn.text.trim().is_empty() && !turn.saw_thinking {
+                // 被安全策略拦截或直接截断到空时，把真实原因告诉用户，
+                // 而不是笼统一句"没有返回内容"。
+                if let Some(reason) = turn.stop_reason.as_deref() {
+                    if stop_reason_is_incomplete(Some(reason)) {
+                        return Err(LLMError::ApiError(stop_reason_notice(reason)));
+                    }
+                }
                 return Err(LLMError::ApiError("LLM did not return content".to_string()));
             }
         } else if force_final {
@@ -2367,7 +2867,7 @@ async fn finalize_turn(
     }
 
     log::info!("[LLM] stream_message 完成: session={}", request.session_id);
-    emit_stream_chunk(app_handle, request, message_id, String::new(), false, true);
+    emit_stream_done(app_handle, request, message_id, turn.stop_reason.take());
     Ok(())
 }
 
@@ -2632,6 +3132,9 @@ impl TurnThinking {
 pub struct TurnResult {
     pub outcome: TurnOutcome,
     pub thinking: TurnThinking,
+    /// 本轮结束原因原文（`finish_reason` / `stop_reason` / `finishReason`）。
+    /// Workspace Agent 用 `stop_reason_is_incomplete` 判断回复是否被截断。
+    pub stop_reason: Option<String>,
 }
 
 /// 从 Anthropic 的 content 块数组里拆出思考内容：思考块只取 thinking/redacted_thinking
@@ -2975,6 +3478,24 @@ pub(crate) async fn run_turn_with_cancel(
         Ok(json)
     };
     let json = with_total_timeout(LLM_REQUEST_TIMEOUT, request_flow).await?;
+    // 结束原因：决定这条 Agent 回复是否被截断/拦截（见 stop_reason_is_incomplete）
+    let stop_reason = match provider {
+        "anthropic" => json.get("stop_reason").and_then(|v| v.as_str()).map(str::to_string),
+        "google" => json
+            .get("candidates")
+            .and_then(|c| c.as_array())
+            .and_then(|a| a.first())
+            .and_then(|c| c.get("finishReason"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        _ => json
+            .get("choices")
+            .and_then(|c| c.as_array())
+            .and_then(|a| a.first())
+            .and_then(|c| c.get("finish_reason"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+    };
 
     match provider {
         "anthropic" => {
@@ -2992,6 +3513,7 @@ pub(crate) async fn run_turn_with_cancel(
                 return Ok(TurnResult {
                     outcome: TurnOutcome::ToolCalls(calls),
                     thinking: thinking_from_anthropic_blocks(&blocks),
+                    stop_reason: stop_reason.clone(),
                 });
             }
             let text = blocks
@@ -3004,6 +3526,7 @@ pub(crate) async fn run_turn_with_cancel(
             Ok(TurnResult {
                 outcome: TurnOutcome::Text(text),
                 thinking: thinking_from_anthropic_blocks(&blocks),
+                stop_reason,
             })
         }
         "google" => {
@@ -3026,10 +3549,18 @@ pub(crate) async fn run_turn_with_cancel(
                 })
                 .collect();
             if !calls.is_empty() {
-                return Ok(TurnResult { outcome: TurnOutcome::ToolCalls(calls), thinking: TurnThinking::default() });
+                return Ok(TurnResult {
+                    outcome: TurnOutcome::ToolCalls(calls),
+                    thinking: TurnThinking::default(),
+                    stop_reason: stop_reason.clone(),
+                });
             }
             let text: String = parts.iter().filter_map(|p| p.get("text").and_then(|t| t.as_str())).collect();
-            Ok(TurnResult { outcome: TurnOutcome::Text(text), thinking: TurnThinking::default() })
+            Ok(TurnResult {
+                outcome: TurnOutcome::Text(text),
+                thinking: TurnThinking::default(),
+                stop_reason,
+            })
         }
         _ => {
             let message = json
@@ -3055,7 +3586,11 @@ pub(crate) async fn run_turn_with_cancel(
                 })
                 .unwrap_or_default();
             if !calls.is_empty() {
-                return Ok(TurnResult { outcome: TurnOutcome::ToolCalls(calls), thinking: openai_reasoning_thinking(&message) });
+                return Ok(TurnResult {
+                    outcome: TurnOutcome::ToolCalls(calls),
+                    thinking: openai_reasoning_thinking(&message),
+                    stop_reason: stop_reason.clone(),
+                });
             }
             let (text, used_reasoning_fallback) = if allow_reasoning_fallback {
                 extract_compaction_response_text(&message)
@@ -3077,6 +3612,7 @@ pub(crate) async fn run_turn_with_cancel(
             Ok(TurnResult {
                 outcome: TurnOutcome::Text(text),
                 thinking: openai_reasoning_thinking(&message),
+                stop_reason,
             })
         }
     }
@@ -3190,7 +3726,7 @@ fn build_run_turn_body(
                 generation_config["maxOutputTokens"] = serde_json::json!(v);
             }
             if enable_thinking {
-                generation_config["thinkingConfig"] = serde_json::json!({"thinkingBudget": 8000});
+                generation_config["thinkingConfig"] = google_thinking_config(model, None);
             }
             let mut b = serde_json::json!({
                 "contents": native_messages, "generationConfig": generation_config,
@@ -3214,9 +3750,7 @@ fn build_run_turn_body(
             }
             all_messages.extend_from_slice(native_messages);
             let mut b = serde_json::json!({ "model": model, "messages": all_messages, "stream": false });
-            if let Some(v) = max_tokens {
-                b["max_tokens"] = serde_json::json!(v);
-            }
+            apply_max_tokens(&mut b, provider, max_tokens);
             // 与流式请求保持一致：SiliconFlow 默认开启思考，因此关掉时也要明确传 false。
             if provider == "siliconflow" {
                 b["enable_thinking"] = serde_json::json!(enable_thinking);
@@ -3244,6 +3778,9 @@ fn build_run_turn_body(
             // 与聊天路径同款：各家开启「保留思考」的额外请求参数
             if pass_thinking {
                 apply_thinking_passthrough_params(&mut b, provider, model);
+            } else {
+                // 与聊天路径同款：关闭默认开启思考的模型（回传思考时不覆盖厂商参数）
+                apply_thinking_switch(&mut b, provider, model, enable_thinking);
             }
             b
         }
@@ -4017,7 +4554,7 @@ mod provider_tool_calling_tests {
         assistant.thinking = Some("先算一下".to_string());
         let messages = vec![msg("user", "问题"), assistant, msg("user", "继续")];
 
-        for provider in ["deepseek", "moonshot", "zhipu", "aliyun", "local", "custom"] {
+        for provider in ["deepseek", "moonshot", "zhipu", "aliyun", "doubao", "local", "custom"] {
             let on = build_stream_request_body(provider, "test-model", &messages, &[], false, None, true);
             assert_eq!(on["messages"][1]["reasoning_content"], "先算一下", "{provider} 开启后应该回传 reasoning_content");
             let off = build_stream_request_body(provider, "test-model", &messages, &[], false, None, false);
@@ -4025,7 +4562,7 @@ mod provider_tool_calling_tests {
         }
 
         // 官方不支持这个用法的厂商（严格实现会拒收未知字段）一律不带
-        for provider in ["openai", "mistral", "siliconflow", "minimax", "doubao"] {
+        for provider in ["openai", "mistral", "siliconflow", "minimax"] {
             let body = build_stream_request_body(provider, "test-model", &messages, &[], false, None, true);
             assert!(body["messages"][1].get("reasoning_content").is_none(), "{provider} 不应该收到 reasoning_content");
         }
@@ -4140,6 +4677,7 @@ mod provider_tool_calling_tests {
             is_thinking: false,
             done: false,
             thinking_block: Some(serde_json::json!({"type": "thinking", "thinking": "t", "signature": "s"})),
+            stop_reason: None,
         };
         let json = serde_json::to_value(&chunk).expect("serialize chunk");
         // 前端读的是 chunk.thinking_block（与 is_thinking / session_id 同款 snake_case）
@@ -4339,12 +4877,13 @@ mod provider_tool_calling_tests {
         let body = build_run_turn_body("anthropic", "claude-3-5-sonnet", None, &native, &[], None, true, true);
         assert_eq!(body["thinking"]["type"], "enabled");
 
-        // OpenAI 系：各家开启保留思考的额外参数只在开关打开时发
+        // OpenAI 系：各家开启保留思考的额外参数只在回传开关打开时发
         let native = build_native_messages("zhipu", &messages, true);
         let body = build_run_turn_body("zhipu", "glm-5", None, &native, &[], None, false, true);
         assert_eq!(body["thinking"]["clear_thinking"], false);
+        // 两个开关都关着时要显式禁用：GLM-5 默认开启思考，不发参数等于继续思考
         let body = build_run_turn_body("zhipu", "glm-5", None, &native, &[], None, false, false);
-        assert!(body.get("thinking").is_none());
+        assert_eq!(body["thinking"]["type"], "disabled");
     }
 
     fn image_message() -> ChatMessage {
@@ -4768,6 +5307,63 @@ data: {"type":"message_stop"}"#,
         assert_eq!(turn.tool_calls.len(), 1);
         assert_eq!(turn.tool_calls[0].id, "toolu_1");
         assert_eq!(turn.tool_calls[0].function.arguments, "{\"a\":1,\"b\":2}");
+    }
+
+    #[tokio::test]
+    async fn streaming_request_collects_anthropic_usage_from_start_and_delta_events() {
+        // Anthropic 的用量拆在 message_start（输入，含缓存读写）和 message_delta
+        // （累计输出）两帧里，必须合并；否则界面上 Claude 的 token 计数永远是 0。
+        let (url, _) = mock_sse_server(vec![sse_chunks(&[
+            r#"data: {"type":"message_start","message":{"usage":{"input_tokens":100,"cache_creation_input_tokens":20,"cache_read_input_tokens":30,"output_tokens":1}}}"#,
+            r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"好"}}"#,
+            r#"data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":42}}"#,
+            r#"data: {"type":"message_stop"}"#,
+        ])])
+        .await;
+
+        let (turn, _) = collect_turn("anthropic", &url, &serde_json::json!({})).await;
+
+        assert_eq!(
+            turn.usage,
+            Some(TokenUsage { prompt_tokens: 150, completion_tokens: 42, total_tokens: 192 }),
+            "输入侧要把 input + cache_creation + cache_read 加起来"
+        );
+    }
+
+    #[tokio::test]
+    async fn streaming_request_collects_gemini_usage_metadata_without_dropping_the_last_text() {
+        // Gemini 把 usageMetadata 和最后一段正文放在同一帧里，用量解析不能把它吞掉。
+        let (url, _) = mock_sse_server(vec![sse_chunks(&[
+            r#"data: {"candidates":[{"content":{"parts":[{"text":"结论"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":7,"totalTokenCount":19}}"#,
+        ])])
+        .await;
+
+        let (turn, deltas) = collect_turn("google", &url, &serde_json::json!({})).await;
+
+        assert_eq!(turn.text, "结论");
+        assert_eq!(deltas, vec![TurnDelta::Text("结论".into())]);
+        assert_eq!(
+            turn.usage,
+            Some(TokenUsage { prompt_tokens: 12, completion_tokens: 7, total_tokens: 19 })
+        );
+    }
+
+    #[tokio::test]
+    async fn streaming_request_forwards_gemini_thought_parts_as_thinking() {
+        // includeThoughts 打开后，思考摘要带 `thought: true`，不能混进正文。
+        let (url, _) = mock_sse_server(vec![sse_chunks(&[
+            r#"data: {"candidates":[{"content":{"parts":[{"text":"先想想","thought":true}]}}]}"#,
+            r#"data: {"candidates":[{"content":{"parts":[{"text":"答案"}]}}]}"#,
+        ])])
+        .await;
+
+        let (turn, deltas) = collect_turn("google", &url, &serde_json::json!({})).await;
+
+        assert_eq!(turn.text, "答案");
+        assert_eq!(
+            deltas,
+            vec![TurnDelta::Thinking("先想想".into()), TurnDelta::Text("答案".into())]
+        );
     }
 
     #[tokio::test]
@@ -5256,6 +5852,171 @@ data: {"type":"message_stop"}"#,
 
         let google = build_run_turn_body("google", "gemini-2.5-pro", None, &msgs, &[], None, true, false);
         assert_eq!(google["generationConfig"]["thinkingConfig"]["thinkingBudget"], 8000);
+    }
+
+    #[test]
+    fn openai_uses_max_completion_tokens_while_compatible_providers_keep_max_tokens() {
+        let msgs = vec![native_msg("user", "hi")];
+
+        let openai = build_run_turn_body("openai", "o3", None, &msgs, &[], Some(800), false, false);
+        assert_eq!(openai["max_completion_tokens"], 800, "推理模型会拒绝 max_tokens");
+        assert!(openai.get("max_tokens").is_none());
+
+        let deepseek = build_run_turn_body("deepseek", "deepseek-chat", None, &msgs, &[], Some(800), false, false);
+        assert_eq!(deepseek["max_tokens"], 800);
+        assert!(deepseek.get("max_completion_tokens").is_none());
+    }
+
+    #[test]
+    fn mistral_does_not_receive_stream_options_it_does_not_document() {
+        let messages = vec![msg("user", "hi")];
+        let mistral = build_stream_request_body("mistral", "mistral-large-latest", &messages, &[], false, None, false);
+        assert!(mistral.get("stream_options").is_none(), "Mistral 对未知字段很严格");
+
+        let deepseek = build_stream_request_body("deepseek", "deepseek-chat", &messages, &[], false, None, false);
+        assert_eq!(deepseek["stream_options"]["include_usage"], true);
+    }
+
+    #[test]
+    fn gemini_thinking_uses_level_on_newer_generations_and_budget_on_2_5() {
+        let messages = vec![msg("user", "hi")];
+
+        let gemini3 = build_stream_request_body("google", "gemini-3.1-pro", &messages, &[], true, None, false);
+        let cfg3 = &gemini3["generationConfig"]["thinkingConfig"];
+        assert_eq!(cfg3["thinkingLevel"], "HIGH");
+        assert_eq!(cfg3["includeThoughts"], true);
+        assert!(cfg3.get("thinkingBudget").is_none(), "thinkingLevel 与 thinkingBudget 不能混发");
+
+        let g25 = build_stream_request_body("google", "gemini-2.5-pro", &messages, &[], true, None, false);
+        let cfg25 = &g25["generationConfig"]["thinkingConfig"];
+        assert_eq!(cfg25["thinkingBudget"], 8000);
+        assert!(cfg25.get("thinkingLevel").is_none(), "老模型收到 thinkingLevel 会直接报错");
+    }
+
+    #[test]
+    fn thinking_switch_only_emits_the_vendor_specific_disable_parameter() {
+        let messages = vec![msg("user", "hi")];
+        let body_for = |provider: &str, model: &str, on: bool| {
+            build_stream_request_body(provider, model, &messages, &[], on, None, false)
+        };
+
+        assert_eq!(body_for("aliyun", "qwen4-max", false)["enable_thinking"], false);
+        assert!(body_for("aliyun", "qwen4-max", true).get("enable_thinking").is_none());
+
+        assert_eq!(body_for("zhipu", "glm-5", false)["thinking"]["type"], "disabled");
+        assert!(body_for("zhipu", "glm-5", true).get("thinking").is_none());
+        // glm-4 及更早的型号不接受 thinking 字段
+        assert!(body_for("zhipu", "glm-4-plus", false).get("thinking").is_none());
+
+        assert_eq!(
+            body_for("doubao", "doubao-seed-2-1-pro", false)["thinking"]["type"],
+            "disabled"
+        );
+        assert!(body_for("doubao", "doubao-seed-2-1-pro", true).get("thinking").is_none());
+
+        assert_eq!(body_for("moonshot", "kimi-k2.6", false)["thinking"]["type"], "disabled");
+        // k3 拒绝 thinking 参数，k2.7-code 拒绝 disabled——两者都不能发。
+        for model in ["kimi-k3", "kimi-k2.7-code"] {
+            assert!(
+                body_for("moonshot", model, false).get("thinking").is_none(),
+                "{model} 不应该收到 thinking 参数"
+            );
+        }
+    }
+
+    #[test]
+    fn stop_reason_is_parsed_for_every_provider_shape() {
+        assert_eq!(
+            parse_stop_reason("openai", r#"data: {"choices":[{"delta":{},"finish_reason":"length"}]}"#).as_deref(),
+            Some("length")
+        );
+        // 中间块的 finish_reason 是 null，不能当成停止原因
+        assert_eq!(parse_stop_reason("deepseek", r#"data: {"choices":[{"delta":{"content":"x"},"finish_reason":null}]}"#), None);
+        assert_eq!(
+            parse_stop_reason("anthropic", r#"data: {"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":3}}"#).as_deref(),
+            Some("max_tokens")
+        );
+        assert_eq!(
+            parse_stop_reason("google", r#"data: {"candidates":[{"content":{"parts":[{"text":"x"}]},"finishReason":"MAX_TOKENS"}]}"#).as_deref(),
+            Some("MAX_TOKENS")
+        );
+
+        assert!(stop_reason_is_incomplete(Some("length")));
+        assert!(stop_reason_is_incomplete(Some("MAX_TOKENS")));
+        assert!(stop_reason_is_incomplete(Some("model_context_window_exceeded")));
+        assert!(stop_reason_is_incomplete(Some("content_filter")));
+        assert!(stop_reason_is_incomplete(Some("refusal")));
+        assert!(!stop_reason_is_incomplete(Some("stop")));
+        assert!(!stop_reason_is_incomplete(Some("tool_calls")));
+        assert!(!stop_reason_is_incomplete(Some("end_turn")));
+        assert!(!stop_reason_is_incomplete(None));
+    }
+
+    #[test]
+    fn prompt_cache_key_only_goes_to_openai() {
+        let mut openai = serde_json::json!({});
+        apply_prompt_cache_key(&mut openai, "openai", "session-1");
+        assert_eq!(openai["prompt_cache_key"], "session-1");
+
+        let mut deepseek = serde_json::json!({});
+        apply_prompt_cache_key(&mut deepseek, "deepseek", "session-1");
+        assert!(deepseek.get("prompt_cache_key").is_none(), "其他兼容服务商不一定接受未知字段");
+    }
+
+    #[test]
+    fn reasoning_effort_maps_to_each_vendors_documented_enum() {
+        let effort_of = |provider: &str, model: &str, thinking: bool, effort: &str| {
+            let mut body = serde_json::json!({});
+            apply_reasoning_effort(&mut body, provider, model, thinking, Some(effort));
+            body
+        };
+
+        // OpenAI：推理型号发原值；gpt-4o 这类非推理型号发了会 400
+        assert_eq!(effort_of("openai", "gpt-5.5", false, "high")["reasoning_effort"], "high");
+        assert!(effort_of("openai", "gpt-4o", false, "high").get("reasoning_effort").is_none());
+
+        // DeepSeek / Kimi K3 / 智谱只认 low/high：medium 折到 high
+        assert_eq!(effort_of("deepseek", "deepseek-v4-pro", true, "medium")["reasoning_effort"], "high");
+        assert!(effort_of("deepseek", "deepseek-chat", true, "high").get("reasoning_effort").is_none(), "老型号不接受新参数");
+        assert_eq!(effort_of("moonshot", "kimi-k3", true, "low")["reasoning_effort"], "low");
+        assert!(effort_of("moonshot", "kimi-k2.6", true, "low").get("reasoning_effort").is_none());
+        assert_eq!(effort_of("zhipu", "glm-5.1", true, "medium")["reasoning_effort"], "high");
+
+        // 豆包 / MiniMax 接受完整三档
+        assert_eq!(effort_of("doubao", "doubao-seed-2-1-pro", true, "medium")["reasoning_effort"], "medium");
+        assert_eq!(effort_of("minimax", "MiniMax-M4", true, "low")["reasoning_effort"], "low");
+        assert!(effort_of("minimax", "MiniMax-M3", true, "low").get("reasoning_effort").is_none(), "M3 官方明确忽略该字段");
+        // MiniMax 没有思考开关，enable_thinking 恒为 false，但档位仍然要发出去
+        assert_eq!(effort_of("minimax", "MiniMax-M4", false, "low")["reasoning_effort"], "low");
+
+        // 思考关着时，有开关的服务商不发强度；OpenAI 没有开关，照发
+        assert!(effort_of("deepseek", "deepseek-v4-pro", false, "low").get("reasoning_effort").is_none());
+        assert_eq!(effort_of("openai", "gpt-5.5", false, "low")["reasoning_effort"], "low");
+
+        // Gemini：3+ 用大写档位，2.5 用 token 预算
+        assert_eq!(
+            effort_of("google", "gemini-3.1-pro", true, "medium")["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "MEDIUM"
+        );
+        assert_eq!(
+            effort_of("google", "gemini-2.5-pro", true, "low")["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+            2048
+        );
+
+        // 不支持的服务商保持原样
+        assert!(effort_of("mistral", "mistral-large-latest", true, "high").get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn thinking_effort_capability_matches_the_request_mapping() {
+        assert!(provider_supports_effort("openai", "gpt-5-codex"));
+        assert!(!provider_supports_effort("openai", "gpt-4o"));
+        assert!(provider_supports_effort("deepseek", "deepseek-flash"));
+        assert!(provider_supports_effort("moonshot", "kimi-k3.1-pro"));
+        assert!(provider_supports_effort("doubao", "doubao-seed-2-1-lite"));
+        assert!(provider_supports_effort("minimax", "MiniMax-M3.1-Flash"));
+        assert!(!provider_supports_effort("minimax", "MiniMax-M3"));
+        assert!(!provider_supports_effort("mistral", "mistral-large-latest"));
     }
 
     #[test]

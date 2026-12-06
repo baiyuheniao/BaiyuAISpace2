@@ -63,6 +63,10 @@ Pixtral 系列（如 `pixtral-large-latest`）是 Mistral 的视觉模型。
 
 代码实现见 `src-tauri/src/commands/llm.rs` 的 `build_stream_request_body`，`provider == "mistral"` 时会走这个特殊分支，不套用其他厂商共用的 `{"url": ...}` 格式。
 
+## 流式与用量统计
+
+Mistral 的 Chat Completions 请求 schema 里**没有 `stream_options` / `include_usage`**（2026-12-06 核对官方 OpenAPI：0 处匹配）。Mistral 对未知字段一向严格，所以代码只在确认支持的服务商上发送 `stream_options`，Mistral 分支不发；代价是 Mistral 的流式回复拿不到服务端 token 用量（界面按 0 计）。
+
 ## 常用模型
 
 - mistral-large-latest
@@ -73,5 +77,6 @@ Pixtral 系列（如 `pixtral-large-latest`）是 Mistral 的视觉模型。
 
 ## 更新日志
 
+- 2026-12-06: 记录 `stream_options` 不在 Mistral schema 中、代码已按服务商分流发送
 - 2026-07-02: 核实并补充图片输入格式 —— image_url 是裸字符串，不是对象，与 OpenAI 及其余所有服务商不同
 - 2026-04-25: 初始文档

@@ -1493,7 +1493,7 @@ async fn process_agent_wake(
                 .await
                 .map_err(|e| WorkspaceError::LlmError(e.to_string()))?;
 
-                let TurnResult { outcome: rescue_outcome, thinking: rescue_thinking } = rescue_outcome;
+                let TurnResult { outcome: rescue_outcome, thinking: rescue_thinking, stop_reason: _ } = rescue_outcome;
                 match rescue_outcome {
                     TurnOutcome::Text(text) if !text.trim().is_empty() => {
                         append_text_reply(&agent.provider, &mut native_messages, &text, Some(&rescue_thinking), pass_thinking);
@@ -1560,7 +1560,7 @@ async fn process_agent_wake(
         )
         .await
         .map_err(|e| WorkspaceError::LlmError(e.to_string()))?;
-        let TurnResult { outcome, thinking: round_thinking } = outcome;
+        let TurnResult { outcome, thinking: round_thinking, stop_reason } = outcome;
 
         match outcome {
             TurnOutcome::Text(text) => {
@@ -1580,6 +1580,22 @@ async fn process_agent_wake(
                     "[workspace] Agent「{}」产出最终回复 ({} 字符)",
                     agent.name, text.len()
                 );
+                // 截断/拦截的回复不能当正常收尾：把原因带到消息里，用户才知道
+                // 自己看到的是半截答案，而不是模型本来就这么短。
+                let text = match stop_reason.as_deref() {
+                    Some(reason) if crate::commands::llm::stop_reason_is_incomplete(Some(reason)) => {
+                        log::warn!(
+                            "[workspace] Agent「{}」回复未正常结束: {}",
+                            agent.name, reason
+                        );
+                        format!(
+                            "{}\n\n（本轮回复未完整结束：{}）",
+                            text.trim_end(),
+                            crate::commands::llm::stop_reason_notice(reason)
+                        )
+                    }
+                    _ => text,
+                };
                 append_text_reply(&agent.provider, &mut native_messages, &text, Some(&round_thinking), pass_thinking);
                 send_workspace_message_with_thinking(app_handle, workspace_id, agent_id, "user", &text, &round_thinking).await;
                 produced_final_text = true;
@@ -1811,7 +1827,7 @@ fn raw_blocks_to_replay<'a>(
 /// 返回工具调用都属于真实失败，不能让上层把本次唤醒误记为成功。
 fn require_forced_final_text(outcome: Result<TurnResult, String>) -> Result<(String, TurnThinking), String> {
     match outcome {
-        Ok(TurnResult { outcome: TurnOutcome::Text(text), thinking }) if !text.trim().is_empty() => Ok((text, thinking)),
+        Ok(TurnResult { outcome: TurnOutcome::Text(text), thinking, .. }) if !text.trim().is_empty() => Ok((text, thinking)),
         Ok(TurnResult { outcome: TurnOutcome::Text(_), .. }) => Err("强制收尾轮未产出文字内容".to_string()),
         Ok(TurnResult { outcome: TurnOutcome::ToolCalls(_), .. }) => Err("强制收尾轮在未提供工具时仍返回工具调用".to_string()),
         Err(error) => Err(format!("强制收尾轮请求失败: {}", error)),
@@ -3387,7 +3403,7 @@ mod forced_finalization_tests {
 
     #[test]
     fn accepts_non_empty_forced_final_text() {
-        let result = require_forced_final_text(Ok(TurnResult { outcome: TurnOutcome::Text("完成".to_string()), thinking: TurnThinking::default() }));
+        let result = require_forced_final_text(Ok(TurnResult { outcome: TurnOutcome::Text("完成".to_string()), thinking: TurnThinking::default(), stop_reason: None }));
         let (text, thinking) = result.expect("非空文字应该通过");
         assert_eq!(text, "完成");
         assert!(thinking.is_empty());
@@ -3395,12 +3411,12 @@ mod forced_finalization_tests {
 
     #[test]
     fn rejects_silent_or_invalid_forced_final_results() {
-        assert!(require_forced_final_text(Ok(TurnResult { outcome: TurnOutcome::Text("  ".to_string()), thinking: TurnThinking::default() })).is_err());
+        assert!(require_forced_final_text(Ok(TurnResult { outcome: TurnOutcome::Text("  ".to_string()), thinking: TurnThinking::default(), stop_reason: None })).is_err());
         assert!(require_forced_final_text(Ok(TurnResult { outcome: TurnOutcome::ToolCalls(vec![PendingToolCall {
             id: "unexpected".to_string(),
             name: "unused".to_string(),
             arguments: serde_json::json!({}),
-        }]), thinking: TurnThinking::default() }))
+        }]), thinking: TurnThinking::default(), stop_reason: None }))
         .is_err());
         assert!(require_forced_final_text(Err("timeout".to_string())).is_err());
     }
