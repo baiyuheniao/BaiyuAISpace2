@@ -256,7 +256,7 @@ pub struct WorkspaceMessage {
     /// 图片附件（base64，不含 data URL 前缀）。目前只有用户发出的消息会带；
     /// Agent 唤醒回放时会把它们送进支持视觉的模型。
     #[serde(default)]
-    pub images: Vec<crate::commands::llm::ImageAttachment>,
+    pub images: Vec<crate::llm::ImageAttachment>,
     /// 产出这条消息的那一轮推理的思考文本（reasoning）。入库是为了跨唤醒/
     /// 跨重启仍能把思考回传给服务商；开关关着时它也照样存，只是不回传。
     #[serde(default)]
