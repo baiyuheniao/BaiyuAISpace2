@@ -39,16 +39,17 @@ pnpm install && pnpm build          # 先这两步
 cd src-tauri && cargo build         # 然后才能单独编译后端
 ```
 
-### ⚠️ 坑 2：没有常规测试套件
+### ⚠️ 坑 2：前端没有自动化测试
 
-本项目目前没有单元测试/集成测试套件（唯一的自动化测试是
-`src-tauri/src/workspace_smoke_test.rs` 冒烟测试）。**正确性门禁就是双构建**：
+Rust 侧有单元测试（`cd src-tauri && cargo test`，当前 171 个用例，含
+`workspace_smoke_test.rs` 冒烟测试），CI 会跑；**前端没有任何自动化测试**，
+行为只能靠手测（清单见 `docs/MANUAL_TEST_CHECKLIST.md`）。**基础门禁是双构建**：
 
 1. `pnpm build` —— 前端类型检查必须通过
 2. `cargo build`（在 `src-tauri/` 下）—— 后端编译必须通过
 
-提交 PR 前请确保两者都过；CI 会在 Windows 和 Ubuntu 上跑同样的检查。
-涉及功能行为的改动，请在 PR 描述里说明手动验证的步骤和结果。
+提交 PR 前请确保两者都过；CI 会在 Windows 和 Ubuntu 上跑 `pnpm build`、
+`cargo check` 与 `cargo test`。涉及功能行为的改动，请在 PR 描述里说明手动验证的步骤和结果。
 
 ## 代码规范
 
