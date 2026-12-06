@@ -14,9 +14,9 @@ description: Run an autonomous full test pass of BaiyuAISpace2 (backend gates + 
 
 ## 测试顺序（用户指定过：先后端再前端）
 
-1. **后端门禁**：`pnpm build`（vue-tsc + vite）、`cd src-tauri && cargo build`。
-   仓库没有常规测试套件；`src-tauri/src/workspace_smoke_test.rs` 是
-   Agent Team 的冒烟测试，可单独跑。
+1. **后端门禁**：`pnpm build`（vue-tsc + vite）、`cd src-tauri && cargo build`，
+   再跑 `cargo test`（Rust 侧现有 171 个用例，含 Agent Team 冒烟测试）。
+   前端暂无自动化测试。
 2. **前端/整体**：用 `run-baiyuaispace2` skill 的 driver 启动真实应用，
    逐视图导航、截图、点击核心流程（Chat / History / 知识库 / MCP / Skill /
    本地部署 / Agent Team / Settings）。MCP 和 Skill 模块容易漏测，

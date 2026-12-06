@@ -21,8 +21,11 @@ pnpm format                        # prettier
 
 - **构建顺序**：`cargo build` 编译期读取 `dist/`（tauri.conf.json 的 `frontendDist`），
   从未跑过 `pnpm build` 时先跑它，否则 cargo 直接 panic。
-- **没有常规测试套件**。唯一的自动化测试是 `src-tauri/src/workspace_smoke_test.rs`
-  （Agent Team 冒烟测试）。正确性门禁就是 `pnpm build` + `cargo build`。
+- **测试**：CI（`.github/workflows/ci.yml`）在 Windows / Ubuntu 上跑 `pnpm build`、
+  `cargo check` 与 `cargo test`；Rust 侧 `cargo test` 现有 171 个用例（含
+  `workspace_smoke_test.rs` 冒烟测试），前端没有自动化测试，行为靠
+  `docs/MANUAL_TEST_CHECKLIST.md` 手测。本地门禁：`pnpm build` + `cargo build`
+  （改了后端逻辑再加 `cargo test`）。
 - 以 Agent 身份启动/操作/截图应用：用 `run-baiyuaispace2` skill（CDP driver），
   不要用 `pnpm tauri dev`。注意 WebView2 profile 锁：同一时刻只能跑一个实例。
 
