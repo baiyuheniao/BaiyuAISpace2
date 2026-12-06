@@ -326,7 +326,8 @@ BaiyuAISpace2/
 │   ├── types.rs                # 共享类型定义
 │   ├── workspace_smoke_test.rs # Agent Team 冒烟测试
 │   ├── llm/                    # LLM 对接领域（原 commands/llm.rs 按职责拆分）
-│   │   ├── provider.rs         # 服务商清单、思考开关/强度、请求头
+│   │   ├── providers/          # 每家服务商一个模块（anthropic/google/openai + 各家差异）
+│   │   ├── provider.rs         # 服务商清单、能力查询、端点与请求头
 │   │   ├── request.rs          # 各服务商请求体构造与历史消息拼装
 │   │   ├── stream.rs           # SSE 解析、流式读取、重试
 │   │   ├── turn.rs             # 多轮工具调用循环

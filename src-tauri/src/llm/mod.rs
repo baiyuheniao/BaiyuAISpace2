@@ -44,13 +44,15 @@ const TOOL_RESULT_CHAR_BUDGET: usize = TOOL_RESULT_TOKEN_BUDGET * 4;
 // ============ 子模块 ============
 //
 // - types: 请求/响应/事件数据结构
-// - provider: 服务商清单、思考开关与思考强度、请求头
+// - providers: 每家服务商一个模块（线格式 + 各家差异）
+// - provider: 服务商清单、能力查询、端点与请求头
 // - request: 各服务商的请求体构造与历史消息拼装
 // - stream: HTTP 客户端、SSE 解析、流式读取与事件上报
 // - turn: 工具调用循环、单轮执行与收尾
 // - compact: 上下文压缩
 // - commands: 对前端暴露的 Tauri 命令
 
+pub(crate) mod providers;
 pub(crate) mod types;
 pub(crate) mod provider;
 pub(crate) mod request;
@@ -63,6 +65,7 @@ pub(crate) mod commands;
 mod tests;
 
 pub(crate) use provider::*;
+pub(crate) use providers::*;
 pub(crate) use request::*;
 pub(crate) use stream::*;
 pub(crate) use turn::*;

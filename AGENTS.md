@@ -47,12 +47,13 @@ pnpm format                        # prettier
 关键单点：
 
 - **`src-tauri/src/llm/` 是全部 15+ 家 LLM 服务商的对接层**（原 `commands/llm.rs`，
-  6185 行的单文件已按职责拆成 `mod.rs` / `types.rs` / `provider.rs` / `request.rs` /
-  `stream.rs` / `turn.rs` / `compact.rs` / `commands.rs`）：`provider.rs` 的 `PROVIDER_CONFIGS`
-  定义服务商清单/端点/认证方式与思考开关，`request.rs` 按 provider 分支构造请求体
-  （多模态、思考模式、缓存），`stream.rs` 负责 SSE 解析与流式读取，`turn.rs` 跑多轮 MCP
-  工具调用循环。改任何服务商行为都在这个目录里。各家 API 的核对结论沉淀在
-  `docs/api-manuals/`，改对接代码前先读对应手册（系统性核对用 `audit-llm-providers` skill）。
+  6185 行的单文件已按职责拆成 `mod.rs` / `types.rs` / `provider.rs` / `providers/` /
+  `request.rs` / `stream.rs` / `turn.rs` / `compact.rs` / `commands.rs`）：`provider.rs` 的
+  `PROVIDER_CONFIGS` 定义服务商清单/端点/认证方式；`providers/` 下每家服务商一个模块
+  （`anthropic.rs` / `google.rs` / `openai.rs` 各自实现请求体与 SSE 解析，其余模块只放该家
+  的思考开关、保留思考参数、强度档位等差异）；`request.rs` / `stream.rs` 只做通用流程与分发，
+  `turn.rs` 跑多轮 MCP 工具调用循环。改任何服务商行为都在 `providers/` 里。各家 API 的核对结论
+  沉淀在 `docs/api-manuals/`，改对接代码前先读对应手册（系统性核对用 `audit-llm-providers` skill）。
 - `main.rs` 注册所有 command 并 `app.manage()` 各领域 state（DbState、KbState、
   WorkspaceState 等）；新增 command 记得两处都登记。
 - `db.rs` 是主 SQLite 层；knowledge_base 和 workspace 各有自己的 `db.rs`。
