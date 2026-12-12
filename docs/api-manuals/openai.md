@@ -65,14 +65,14 @@ curl https://api.openai.com/v1/chat/completions \
 
 来源：https://developers.openai.com/api/reference/resources/chat （2026-12-06 核对）。
 
-- **`max_tokens` 已被官方标记 deprecated，并且与 o 系列推理模型不兼容**；统一用 `max_completion_tokens`（它同时覆盖可见输出与推理 token）。代码对 `provider == "openai"` 发 `max_completion_tokens`，其余 OpenAI 兼容服务商仍发 `max_tokens`（见 `apply_max_tokens`）。
+- **`max_tokens` 已被官方标记 deprecated，并且与 o 系列推理模型不兼容**；统一用 `max_completion_tokens`（它同时覆盖可见输出与推理 token）。代码对 `provider == "openai"` 发 `max_completion_tokens`，其余 OpenAI 兼容服务商仍发 `max_tokens`（见 `providers/mod.rs` 的 `apply_max_tokens`，分流在 `providers/openai.rs`）。
 - `reasoning_effort` 取值 `none / minimal / low / medium / high / xhigh / max`，具体支持哪些值取决于模型；代码只对**推理型号**（`o1/o3/o4/gpt-5*/gpt-6*/codex`）下发用户选的 `low/medium/high`，非推理型号（gpt-4o 等）一律不发——发错值会 400。
-- **Prompt Caching**：支持的模型默认自动生效，可用 `prompt_cache_key` 提升命中率（替代旧的 `user` 字段）。代码现在给 OpenAI 发 `prompt_cache_key = 会话 ID`，同一会话内缓存路由稳定。
-- `custom` / `azure` 不发 `reasoning_effort`：前者不确定服务端实现，后者的 api-version（2024-06-01）还不认识这些新参数。
+- **Prompt Caching**：支持的模型默认自动生效，可用 `prompt_cache_key` 提升命中率（替代旧的 `user` 字段）。代码给 OpenAI 发 `prompt_cache_key = 会话 ID`（见 `providers/mod.rs` 的 `apply_prompt_cache_key`），同一会话内缓存路由稳定；其他兼容服务商不发该字段（对未知字段的容忍度参差）。
+- 其余服务商的强度差异（见 `providers/mod.rs` 的 `apply_reasoning_effort`）：`azure` 不发 `reasoning_effort`（其 api-version 2024-06-01 还不认识这些参数）；`custom` / `local` / `openclaw` 与推理型号一样按用户选的档位发，思考关掉时改发 `reasoning_effort: "none"`。
 
 ## 结束原因（finish_reason）
 
-`choices[].finish_reason` 只在最后一块有值（中间块是 null）。代码现在会读它，并把 `length` / `content_filter` 翻译成用户提示；`stop` / `tool_calls` 视为正常结束。
+`choices[].finish_reason` 只在最后一块有值（中间块是 null）。代码会读它（`stream.rs` 的 `parse_stop_reason`），并把 `length` / `content_filter` 等翻译成用户提示（`stop_reason_notice`）；`stop` / `tool_calls` 视为正常结束。
 
 ## 流式用量
 
@@ -89,6 +89,7 @@ curl https://api.openai.com/v1/chat/completions \
 
 ## 更新日志
 
+- 2026-12-12: 校正代码位置引用到拆分后的 `llm/providers/`；修正「`custom` 不发 reasoning_effort」的过时说法（自托管系现在会发档位，关思考时发 `none`；不发的是 `azure`）
 - 2026-12-06: 补充 `max_completion_tokens`（o 系列/gpt-5 不兼容 max_tokens）、`reasoning_effort`、`prompt_cache_key` 与 `stream_options` 说明
 - 2026-07-02: 补充图片输入 (Vision) 格式说明，标注 Mistral 是唯一的格式例外
 - 2026-04-25: 初始文档

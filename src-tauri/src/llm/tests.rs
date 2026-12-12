@@ -463,6 +463,42 @@ mod provider_tool_calling_tests {
     }
 
     #[test]
+    fn thinking_passthrough_support_matches_the_documented_vendor_list() {
+        // 名单来自 providers/mod.rs 的说明：只有官方文档明确支持「历史思考
+        // 内容回传」的服务商才允许打开。Gemini / OpenAI / Azure / Mistral /
+        // 硅基流动 / MiniMax / 文心 / 零一万物都没有这个概念——打开开关后
+        // 请求体必须完全不变，否则等于给它们塞未知字段。
+        let supported = [
+            "anthropic", "moonshot", "deepseek", "aliyun", "zhipu", "doubao", "local",
+            "custom", "openclaw",
+        ];
+        for (provider, _, _) in PROVIDER_CONFIGS {
+            assert_eq!(
+                supports_thinking_passthrough(provider),
+                supported.contains(provider),
+                "{provider} 的思考回传名单与文档不一致"
+            );
+        }
+
+        let mut assistant = msg("assistant", "答案");
+        assistant.thinking = Some("想了想".to_string());
+        assistant.thinking_blocks = Some(vec![serde_json::json!({
+            "type": "thinking", "thinking": "想了想", "signature": "sig"
+        })]);
+        let messages = vec![msg("user", "问题"), assistant, msg("user", "继续")];
+
+        for provider in ["google", "openai", "mistral", "siliconflow", "minimax"] {
+            let on = build_stream_request_body(provider, "test-model", &messages, &[], true, None, true);
+            let off = build_stream_request_body(provider, "test-model", &messages, &[], true, None, false);
+            assert_eq!(on, off, "{provider} 没有思考回传概念，开关不该改变请求体");
+        }
+        // Anthropic 回传思考块原文：开关打开后请求体必须变
+        let on = build_stream_request_body("anthropic", "claude-opus-4-6", &messages, &[], true, None, true);
+        let off = build_stream_request_body("anthropic", "claude-opus-4-6", &messages, &[], true, None, false);
+        assert_ne!(on, off, "Anthropic 开启回传后应带上思考块");
+    }
+
+    #[test]
     fn thinking_passthrough_params_match_each_vendor_contract() {
         let mut aliyun = serde_json::json!({});
         apply_thinking_passthrough_params(&mut aliyun, "aliyun", "qwen3.6-max");

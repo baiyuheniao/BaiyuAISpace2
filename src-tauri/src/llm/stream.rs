@@ -151,199 +151,9 @@ pub(crate) fn parse_sse_line(provider: &str, line: &str) -> Option<StreamContent
     let json: serde_json::Value = serde_json::from_str(data).ok()?;
 
     match provider {
-        "google" => {
-            // Google Gemini 的格式：candidates[0].content.parts[]——每个 part
-            // 要么是 {"text": ...}，要么是 {"functionCall": {"name", "args"}}。
-            // Gemini 会把函数调用的 `args` 在单个 chunk 里就一次性发完整（不像
-            // OpenAI/Anthropic 那样分片增量发送），而且从来不提供 id，所以这里
-            // 纯粹为了内部关联而合成一个——它不会被发回给 Google。
-            let parts = json
-                .get("candidates")
-                .and_then(|c| c.as_array())
-                .and_then(|arr| arr.first())
-                .and_then(|cand| cand.get("content"))
-                .and_then(|content| content.get("parts"))
-                .and_then(|p| p.as_array())?;
-
-            let mut tool_deltas = Vec::new();
-            let mut text_acc = String::new();
-            let mut thought_acc = String::new();
-            for (i, part) in parts.iter().enumerate() {
-                if let Some(call) = part.get("functionCall") {
-                    let name = call.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
-                    let args = call.get("args").cloned().unwrap_or_else(|| serde_json::json!({}));
-                    tool_deltas.push(ToolCallDelta {
-                        index: i as u32,
-                        id: Some(format!("google_call_{}", Uuid::new_v4())),
-                        name: Some(name),
-                        arguments_fragment: Some(args.to_string()),
-                    });
-                } else if let Some(text) = part.get("text").and_then(|t| t.as_str()) {
-                    // includeThoughts 打开后，思考摘要是带 `thought: true` 的
-                    // part——必须单独当成思考转发，混进正文会污染回答。
-                    if part.get("thought").and_then(|v| v.as_bool()).unwrap_or(false) {
-                        thought_acc.push_str(text);
-                    } else {
-                        text_acc.push_str(text);
-                    }
-                }
-            }
-
-            if !tool_deltas.is_empty() {
-                Some(StreamContent::ToolCallDeltas(tool_deltas))
-            } else if !text_acc.is_empty() {
-                Some(StreamContent::Text(text_acc))
-            } else if !thought_acc.is_empty() {
-                Some(StreamContent::Thinking(thought_acc))
-            } else {
-                None
-            }
-        }
-        "anthropic" => {
-            // Anthropic 的文本是通过 content_block_delta{delta.type=text_delta}
-            // 流式发送的；工具调用则是先来一个 content_block_start{content_block.type=tool_use}
-            // （携带 id+name，input 为空），后面跟着一个或多个
-            // content_block_delta{delta.type=input_json_delta} 事件（携带 input
-            // 对象的 `partial_json` 片段，需要按 `index` 拼接，跟 OpenAI 的参数
-            // 片段拼接方式一样）。这一轮真正的流结束信号是 `message_stop` 事件，
-            // 而不是 `[DONE]` 哨兵值。
-            match json.get("type").and_then(|t| t.as_str()) {
-                Some("content_block_delta") => {
-                    let index = json.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as u32;
-                    let delta = json.get("delta")?;
-                    match delta.get("type").and_then(|t| t.as_str()) {
-                        Some("text_delta") => delta
-                            .get("text")
-                            .and_then(|t| t.as_str())
-                            .map(|s| StreamContent::Text(s.to_string())),
-                        // Extended Thinking 的思考增量。除了发给前端展示，调用方
-                        // 还会把它拼进对应索引的思考块里，这样收齐的块可以原样
-                        // 回传（见 StreamContent::ThinkingBlockStart 的说明）。
-                        Some("thinking_delta") => delta
-                            .get("thinking")
-                            .and_then(|t| t.as_str())
-                            .filter(|s| !s.is_empty())
-                            .map(|s| StreamContent::Thinking(s.to_string())),
-                        // 思考块签名：在块的末尾分片到达（Fable 5 这类模型
-                        // thinking 文本恒为空，推理全在 signature 里）。
-                        Some("signature_delta") => delta
-                            .get("signature")
-                            .and_then(|t| t.as_str())
-                            .filter(|s| !s.is_empty())
-                            .map(|s| StreamContent::ThinkingSignature {
-                                index,
-                                signature: s.to_string(),
-                            }),
-                        Some("input_json_delta") => {
-                            let fragment = delta
-                                .get("partial_json")
-                                .and_then(|t| t.as_str())
-                                .unwrap_or("")
-                                .to_string();
-                            Some(StreamContent::ToolCallDeltas(vec![ToolCallDelta {
-                                index,
-                                id: None,
-                                name: None,
-                                arguments_fragment: Some(fragment),
-                            }]))
-                        }
-                        _ => None,
-                    }
-                }
-                Some("content_block_start") => {
-                    let index = json.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as u32;
-                    let block = json.get("content_block")?;
-                    match block.get("type").and_then(|t| t.as_str()) {
-                        Some("tool_use") => {
-                            let id = block.get("id").and_then(|t| t.as_str()).map(|s| s.to_string());
-                            let name = block.get("name").and_then(|t| t.as_str()).map(|s| s.to_string());
-                            Some(StreamContent::ToolCallDeltas(vec![ToolCallDelta {
-                                index,
-                                id,
-                                name,
-                                arguments_fragment: None,
-                            }]))
-                        }
-                        // 思考块开头：thinking 文本可能是空的（推理藏在签名里），
-                        // 也要照样建块——丢掉它等于丢掉这一段推理。
-                        Some("thinking") | Some("redacted_thinking") => {
-                            Some(StreamContent::ThinkingBlockStart {
-                                index,
-                                block: block.clone(),
-                            })
-                        }
-                        _ => None,
-                    }
-                }
-                // 块结束：thinking 块到这里才算收齐（文本 + signature）。
-                Some("content_block_stop") => {
-                    let index = json.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as u32;
-                    Some(StreamContent::ThinkingBlockStop { index })
-                }
-                Some("message_stop") => Some(StreamContent::Done),
-                _ => None,
-            }
-        }
-        _ => {
-            // OpenAI 格式
-            if let Some(usage) = parse_openai_usage(&json) {
-                return Some(StreamContent::Usage(usage));
-            }
-            if let Some(choices) = json["choices"].as_array() {
-                if let Some(first_choice) = choices.first() {
-                    let delta = &first_choice["delta"];
-
-                    // 必须先看 tool_calls、再看 content：Ollama 等实现会在携带
-                    // tool_calls 的 chunk 里同时带上 `"content": ""`（OpenAI 官方
-                    // 是 null）。如果先按 content 分支处理，空字符串照样命中
-                    // as_str()，同一个 chunk 里的 tool_calls 就被整个吞掉——
-                    // 表现为模型明明发起了工具调用，前端却毫无反应、收到空回复。
-                    if let Some(tool_calls) = delta["tool_calls"].as_array() {
-                        // OpenAI 是增量流式发送工具调用的：某个 `index` 的第一个
-                        // delta 携带 `id` + `function.name`，之后同一个 `index`
-                        // 的后续每个 delta 只携带 `function.arguments` 的一个片段
-                        // （id/name 不再出现——不过有些 OpenAI 兼容的 provider，比如
-                        // SiliconFlow，发的是 `""` 而不是直接省略/置 null，所以这里
-                        // 必须把空字符串归一化成"不存在"，否则会把第一个 delta 里
-                        // 积累的真实值覆盖掉）。这里的每个 delta 都只是一次局部更新，
-                        // 不是完整的工具调用——调用方必须在整个流里按 `index` 把
-                        // 片段拼接起来。
-                        let deltas: Vec<_> = tool_calls.iter().filter_map(|call| {
-                            let index = call["index"].as_u64()? as u32;
-                            let id = call["id"].as_str().filter(|s| !s.is_empty()).map(|s| s.to_string());
-                            let name = call["function"]["name"].as_str().filter(|s| !s.is_empty()).map(|s| s.to_string());
-                            let arguments_fragment = call["function"]["arguments"].as_str().map(|s| s.to_string());
-                            Some(ToolCallDelta { index, id, name, arguments_fragment })
-                        }).collect();
-
-                        if !deltas.is_empty() {
-                            return Some(StreamContent::ToolCallDeltas(deltas));
-                        }
-                    }
-
-                    if let Some(content) = delta["content"].as_str() {
-                        if !content.is_empty() {
-                            return Some(StreamContent::Text(content.to_string()));
-                        }
-                    }
-
-                    // 思考型模型的思考增量：DeepSeek/SiliconFlow 系用
-                    // reasoning_content，Ollama 用 reasoning。这类 chunk 的
-                    // content 恒为空串/null——丢弃它们的话，思考占比高的模型
-                    // （比如 Ollama 上的 qwen3.5）在用户看来就是等了半分钟
-                    // 收到一条空回复。单独作为思考过程转发，不混入正文。
-                    if let Some(reasoning) = delta["reasoning_content"]
-                        .as_str()
-                        .or_else(|| delta["reasoning"].as_str())
-                    {
-                        if !reasoning.is_empty() {
-                            return Some(StreamContent::Thinking(reasoning.to_string()));
-                        }
-                    }
-                }
-            }
-            None
-        }
+        "google" => providers::google::parse_line(&json),
+        "anthropic" => providers::anthropic::parse_line(&json),
+        _ => providers::openai::parse_line(&json),
     }
 }
 
@@ -379,98 +189,7 @@ pub(crate) fn parse_openai_usage(json: &serde_json::Value) -> Option<TokenUsage>
     })
 }
 
-/// 从 SSE 事件里取出 token 用量（Anthropic / Gemini）。
-///
-/// OpenAI 形状的用量在 `parse_sse_line` 里处理；这两家则不能那么做：
-/// Anthropic 的 `message_start` / `message_delta` 只带用量、不带内容，而 Gemini
-/// 的 `usageMetadata` 往往和最后一段正文出现在同一帧里——如果让用量解析去
-/// 「抢占」这一帧，最后一段正文就丢了。所以单独走一条旁路。
-pub(crate) fn parse_usage_event(provider: &str, line: &str) -> Option<TokenUsage> {
-    let data = line.strip_prefix("data: ")?;
-    if data == "[DONE]" {
-        return None;
-    }
-    let json: serde_json::Value = serde_json::from_str(data).ok()?;
-    match provider {
-        "anthropic" => match json.get("type").and_then(|t| t.as_str())? {
-            // message_start 给出输入侧用量（含缓存读写），message_delta 给出
-            // 截至当时的累计输出用量，两者合起来才是这次请求的总量。
-            "message_start" => {
-                let usage = json.get("message")?.get("usage")?;
-                Some(TokenUsage {
-                    prompt_tokens: anthropic_input_tokens(usage),
-                    completion_tokens: usage
-                        .get("output_tokens")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0),
-                    total_tokens: 0,
-                })
-            }
-            "message_delta" => Some(TokenUsage {
-                prompt_tokens: 0,
-                completion_tokens: json
-                    .get("usage")?
-                    .get("output_tokens")
-                    .and_then(|v| v.as_u64())?,
-                total_tokens: 0,
-            }),
-            _ => None,
-        },
-        "google" => {
-            let meta = json.get("usageMetadata")?;
-            let prompt = meta.get("promptTokenCount").and_then(|v| v.as_u64())?;
-            let completion = meta
-                .get("candidatesTokenCount")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            Some(TokenUsage {
-                prompt_tokens: prompt,
-                completion_tokens: completion,
-                total_tokens: meta
-                    .get("totalTokenCount")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(prompt + completion),
-            })
-        }
-        _ => None,
-    }
-}
 
-/// 从 SSE 事件里取出本轮停止原因。
-///
-/// 三家字段名与位置都不同，而且都可能和内容同帧到达，所以和用量一样走旁路：
-/// - OpenAI：`choices[].finish_reason`（中间块是 null，只有最后一块有值）
-/// - Anthropic：`message_delta.delta.stop_reason`
-/// - Gemini：`candidates[].finishReason`
-pub(crate) fn parse_stop_reason(provider: &str, line: &str) -> Option<String> {
-    let data = line.strip_prefix("data: ")?;
-    if data == "[DONE]" {
-        return None;
-    }
-    let json: serde_json::Value = serde_json::from_str(data).ok()?;
-    let reason = match provider {
-        "anthropic" => {
-            if json.get("type").and_then(|t| t.as_str()) != Some("message_delta") {
-                return None;
-            }
-            json.get("delta")?.get("stop_reason")
-        }
-        "google" => json
-            .get("candidates")
-            .and_then(|c| c.as_array())?
-            .first()?
-            .get("finishReason"),
-        _ => json
-            .get("choices")
-            .and_then(|c| c.as_array())?
-            .first()?
-            .get("finish_reason"),
-    }?;
-    reason
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string())
-}
 
 /// 停止原因是否意味着「这一轮没正常结束」：达到输出上限、上下文超长、被安全
 /// 策略拦截，或模型拒答。这些情况下正文即使看起来完整，也不该当作正常收尾。
@@ -512,18 +231,6 @@ pub(crate) fn stop_reason_notice(reason: &str) -> String {
     }
 }
 
-/// Anthropic 的输入 token 总数 = input_tokens + 缓存写入 + 缓存读取（官方对
-/// `usage` 的定义，缓存部分单独计费但同属输入）。
-pub(crate) fn anthropic_input_tokens(usage: &serde_json::Value) -> u64 {
-    [
-        "input_tokens",
-        "cache_creation_input_tokens",
-        "cache_read_input_tokens",
-    ]
-    .iter()
-    .filter_map(|key| usage.get(*key).and_then(|v| v.as_u64()))
-    .sum()
-}
 
 /// 合并 Anthropic 分两帧到达的用量：输入相加，输出取累计最大值（message_delta
 /// 给的是累计值，不是增量）。`total_tokens` 由两者相加得出。
@@ -994,3 +701,41 @@ pub(crate) fn emit_thinking_block(
 }
 
 // 流式发送消息命令
+
+
+/// 从 SSE 事件里取出 token 用量（Anthropic / Gemini）。
+///
+/// OpenAI 形状的用量在 `parse_sse_line` 里处理；这两家则不能那么做：
+/// Anthropic 的 `message_start` / `message_delta` 只带用量、不带内容，而 Gemini
+/// 的 `usageMetadata` 往往和最后一段正文出现在同一帧里——如果让用量解析去
+/// 「抢占」这一帧，最后一段正文就丢了。所以单独走一条旁路。
+pub(crate) fn parse_usage_event(provider: &str, line: &str) -> Option<TokenUsage> {
+    let data = line.strip_prefix("data: ")?;
+    if data == "[DONE]" {
+        return None;
+    }
+    let json: serde_json::Value = serde_json::from_str(data).ok()?;
+    match provider {
+        "anthropic" => providers::anthropic::parse_usage(&json),
+        "google" => providers::google::parse_usage(&json),
+        _ => None,
+    }
+}
+
+/// 从 SSE 事件里取出本轮停止原因（OpenAI / Anthropic / Gemini 字段各不相同）。
+pub(crate) fn parse_stop_reason(provider: &str, line: &str) -> Option<String> {
+    let data = line.strip_prefix("data: ")?;
+    if data == "[DONE]" {
+        return None;
+    }
+    let json: serde_json::Value = serde_json::from_str(data).ok()?;
+    let reason = match provider {
+        "anthropic" => providers::anthropic::stop_reason_value(&json),
+        "google" => providers::google::stop_reason_value(&json),
+        _ => providers::openai::stop_reason_value(&json),
+    }?;
+    reason
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+}
