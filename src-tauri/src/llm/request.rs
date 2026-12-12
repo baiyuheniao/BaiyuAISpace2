@@ -54,80 +54,10 @@ pub(crate) fn append_skill_tools(body: &mut serde_json::Value, provider: &str, a
     if autonomous_skills.is_empty() {
         return;
     }
-
-    let describe = |skill: &Skill| -> String {
-        format!(
-            "调用「{}」技能：{}。如果当前任务和这个技能相关，调用它获取具体操作指南。",
-            skill.name, skill.description
-        )
-    };
-
     match provider {
-        "anthropic" => {
-            let skill_tools: Vec<_> = autonomous_skills
-                .iter()
-                .map(|skill| {
-                    serde_json::json!({
-                        "name": format!("skill__{}", skill.id),
-                        "description": describe(skill),
-                        "input_schema": { "type": "object", "properties": {} }
-                    })
-                })
-                .collect();
-
-            match body.get_mut("tools").and_then(|t| t.as_array_mut()) {
-                Some(existing) => existing.extend(skill_tools),
-                None => body["tools"] = serde_json::json!(skill_tools),
-            }
-        }
-        "google" => {
-            let declarations: Vec<_> = autonomous_skills
-                .iter()
-                .map(|skill| {
-                    serde_json::json!({
-                        "name": format!("skill__{}", skill.id),
-                        "description": describe(skill),
-                        "parameters": { "type": "object", "properties": {} }
-                    })
-                })
-                .collect();
-
-            // Gemini 把所有函数声明都放在同一个
-            // `tools[0].functionDeclarations` 数组里，而不是一个 tool 对象
-            // 对应一条记录，所以这里要合并进那个嵌套数组，而不是往顶层
-            // `tools` 里追加新条目。
-            let merged = body
-                .get_mut("tools")
-                .and_then(|t| t.as_array_mut())
-                .and_then(|arr| arr.first_mut())
-                .and_then(|first| first.get_mut("functionDeclarations"))
-                .and_then(|d| d.as_array_mut());
-
-            match merged {
-                Some(existing) => existing.extend(declarations),
-                None => body["tools"] = serde_json::json!([{ "functionDeclarations": declarations }]),
-            }
-        }
-        _ => {
-            let skill_tools: Vec<_> = autonomous_skills
-                .iter()
-                .map(|skill| {
-                    serde_json::json!({
-                        "type": "function",
-                        "function": {
-                            "name": format!("skill__{}", skill.id),
-                            "description": describe(skill),
-                            "parameters": { "type": "object", "properties": {} }
-                        }
-                    })
-                })
-                .collect();
-
-            match body.get_mut("tools").and_then(|t| t.as_array_mut()) {
-                Some(existing) => existing.extend(skill_tools),
-                None => body["tools"] = serde_json::json!(skill_tools),
-            }
-        }
+        "anthropic" => providers::anthropic::append_skill_tools(body, autonomous_skills),
+        "google" => providers::google::append_skill_tools(body, autonomous_skills),
+        _ => providers::openai::append_skill_tools(body, autonomous_skills),
     }
 }
 
@@ -143,84 +73,12 @@ pub(crate) fn append_skill_tools(body: &mut serde_json::Value, provider: &str, a
 /// 一并回传给服务商（Anthropic 用原始思考块，OpenAI 系用 reasoning_content）。
 pub fn build_native_messages(provider: &str, messages: &[ChatMessage], include_thinking: bool) -> Vec<serde_json::Value> {
     let pass_thinking = include_thinking && supports_thinking_passthrough(provider);
-    match provider {
-        "anthropic" => messages
-            .iter()
-            .filter(|m| m.role != "system")
-            .map(|m| {
-                let role = if m.role == "assistant" { "assistant" } else { "user" };
-                if role == "user" && !m.images.is_empty() {
-                    let mut blocks: Vec<serde_json::Value> = m.images.iter().map(|img| serde_json::json!({
-                        "type": "image",
-                        "source": { "type": "base64", "media_type": img.media_type, "data": img.data }
-                    })).collect();
-                    if !m.content.is_empty() {
-                        blocks.push(serde_json::json!({"type": "text", "text": m.content}));
-                    }
-                    serde_json::json!({ "role": role, "content": blocks })
-                } else if role == "assistant" && pass_thinking && m.thinking_blocks.is_some() {
-                    let blocks = anthropic_assistant_blocks(m, true);
-                    if blocks.is_empty() {
-                        serde_json::json!({ "role": role, "content": m.content })
-                    } else {
-                        serde_json::json!({ "role": role, "content": blocks })
-                    }
-                } else {
-                    serde_json::json!({ "role": role, "content": m.content })
-                }
-            })
-            .collect(),
-        "google" => messages
-            .iter()
-            .filter(|m| m.role != "system")
-            .map(|m| {
-                let role = if m.role == "assistant" { "model" } else { "user" };
-                if role == "user" && !m.images.is_empty() {
-                    let mut parts: Vec<serde_json::Value> = vec![];
-                    if !m.content.is_empty() {
-                        parts.push(serde_json::json!({"text": m.content}));
-                    }
-                    for img in &m.images {
-                        parts.push(serde_json::json!({
-                            "inline_data": {"mime_type": img.media_type, "data": img.data}
-                        }));
-                    }
-                    serde_json::json!({ "role": "user", "parts": parts })
-                } else {
-                    serde_json::json!({ "role": role, "parts": [{ "text": m.content }] })
-                }
-            })
-            .collect(),
-        _ => messages
-            .iter()
-            .map(|m| {
-                if m.role == "user" && !m.images.is_empty() {
-                    // OpenAI 兼容的图片格式：image_url 内嵌 data URL
-                    let mut content: Vec<serde_json::Value> = vec![];
-                    if !m.content.is_empty() {
-                        content.push(serde_json::json!({"type": "text", "text": m.content}));
-                    }
-                    for img in &m.images {
-                        let data_uri = format!("data:{};base64,{}", img.media_type, img.data);
-                        content.push(serde_json::json!({
-                            "type": "image_url",
-                            "image_url": {"url": data_uri}
-                        }));
-                    }
-                    serde_json::json!({ "role": m.role, "content": content })
-                } else if m.role == "assistant" && pass_thinking {
-                    // 历史思考回传（OpenAI 系）：assistant 消息带上 reasoning_content
-                    let mut msg = serde_json::json!({ "role": m.role, "content": m.content });
-                    if let Some(thinking) = m.thinking.as_deref().filter(|t| !t.trim().is_empty()) {
-                        msg["reasoning_content"] = serde_json::json!(thinking);
-                    }
-                    msg
-                } else {
-                    serde_json::json!({ "role": m.role, "content": m.content })
-                }
-            })
-            .collect(),
-    }
+    let build = match provider {
+        "anthropic" => providers::anthropic::native_messages,
+        "google" => providers::google::native_messages,
+        _ => providers::openai::native_messages,
+    };
+    build(messages, pass_thinking)
 }
 
 /// 把一轮工具调用（模型的调用请求 + 已执行的结果）追加到原生消息数组上，
@@ -237,73 +95,9 @@ pub fn append_tool_round(
     raw_blocks: Option<&[serde_json::Value]>,
 ) {
     match provider {
-        "anthropic" => {
-            let assistant_blocks: Vec<serde_json::Value> = match raw_blocks.filter(|b| !b.is_empty()) {
-                Some(blocks) => blocks.to_vec(),
-                None => calls
-                    .iter()
-                    .map(|c| {
-                        serde_json::json!({
-                            "type": "tool_use", "id": c.id, "name": c.name, "input": c.arguments,
-                        })
-                    })
-                    .collect(),
-            };
-            native_messages.push(serde_json::json!({ "role": "assistant", "content": assistant_blocks }));
-
-            let tool_result_blocks: Vec<_> = calls
-                .iter()
-                .zip(results.iter())
-                .map(|(c, r)| {
-                    serde_json::json!({
-                        "type": "tool_result",
-                        "tool_use_id": c.id,
-                        "content": serde_json::to_string(r).unwrap_or_else(|_| "null".to_string()),
-                    })
-                })
-                .collect();
-            native_messages.push(serde_json::json!({ "role": "user", "content": tool_result_blocks }));
-        }
-        "google" => {
-            let call_parts: Vec<_> = calls
-                .iter()
-                .map(|c| serde_json::json!({ "functionCall": { "name": c.name, "args": c.arguments } }))
-                .collect();
-            native_messages.push(serde_json::json!({ "role": "model", "parts": call_parts }));
-
-            let response_parts: Vec<_> = calls
-                .iter()
-                .zip(results.iter())
-                .map(|(c, r)| serde_json::json!({ "functionResponse": { "name": c.name, "response": r } }))
-                .collect();
-            // Gemini REST API 要求 functionResponse 部分的 role 必须是 "user"。
-            native_messages.push(serde_json::json!({ "role": "user", "parts": response_parts }));
-        }
-        _ => {
-            let tool_calls_json: Vec<_> = calls
-                .iter()
-                .map(|c| {
-                    serde_json::json!({
-                        "id": c.id,
-                        "type": "function",
-                        "function": {
-                            "name": c.name,
-                            "arguments": serde_json::to_string(&c.arguments).unwrap_or_else(|_| "{}".to_string()),
-                        }
-                    })
-                })
-                .collect();
-            native_messages.push(serde_json::json!({
-                "role": "assistant", "content": serde_json::Value::Null, "tool_calls": tool_calls_json,
-            }));
-            for (c, r) in calls.iter().zip(results.iter()) {
-                native_messages.push(serde_json::json!({
-                    "role": "tool",
-                    "tool_call_id": c.id,
-                    "content": serde_json::to_string(r).unwrap_or_else(|_| "null".to_string()),
-                }));
-            }
-        }
+        "anthropic" => providers::anthropic::append_tool_round(native_messages, calls, results, raw_blocks),
+        "google" => providers::google::append_tool_round(native_messages, calls, results, raw_blocks),
+        _ => providers::openai::append_tool_round(native_messages, calls, results, raw_blocks),
     }
 }
 
@@ -324,21 +118,9 @@ pub fn append_text_reply(
     let include_thinking = include_thinking && supports_thinking_passthrough(provider);
     let thinking = thinking.filter(|t| include_thinking && !t.is_empty());
     match provider {
-        "google" => native_messages.push(serde_json::json!({ "role": "model", "parts": [{ "text": text }] })),
-        "anthropic" => {
-            let mut blocks: Vec<serde_json::Value> = thinking.map(|t| t.blocks.clone()).unwrap_or_default();
-            blocks.push(serde_json::json!({ "type": "text", "text": text }));
-            native_messages.push(serde_json::json!({ "role": "assistant", "content": blocks }));
-        }
-        _ => {
-            let mut message = serde_json::json!({ "role": "assistant", "content": text });
-            if let Some(t) = thinking {
-                if let Some(thinking_text) = t.text.as_deref().filter(|s| !s.trim().is_empty()) {
-                    message["reasoning_content"] = serde_json::json!(thinking_text);
-                }
-            }
-            native_messages.push(message);
-        }
+        "anthropic" => providers::anthropic::append_text_reply(native_messages, text, thinking),
+        "google" => providers::google::append_text_reply(native_messages, text, thinking),
+        _ => providers::openai::append_text_reply(native_messages, text, thinking),
     }
 }
 
@@ -369,8 +151,6 @@ pub(crate) fn build_continuation_body_with_thinking(
     force_final: bool,
     include_thinking: bool,
 ) -> serde_json::Value {
-    const FINAL_NOTICE: &str = "工具调用次数已达上限。现在禁止再调用任何工具；请仅基于已有结果给出最终回答，并明确列出仍未完成或无法确认的工作。";
-
     let pass_thinking = include_thinking && supports_thinking_passthrough(provider);
     let mut body = build_stream_request_body(
         provider,
@@ -383,134 +163,24 @@ pub(crate) fn build_continuation_body_with_thinking(
     );
 
     match provider {
-        "anthropic" => {
-            // Anthropic 要求 tool_use/tool_result 块必须每轮恰好打包成一条
-            // assistant 消息和一条 user 消息（它强制要求 user/assistant 严格
-            // 交替），不像下面 OpenAI 那种一个结果对应一条工具消息的形状。
-            let msgs = body["messages"].as_array_mut().expect("anthropic body has messages");
-            for (index, round) in rounds.iter().enumerate() {
-                let mut assistant_blocks = anthropic_tool_round_assistant_blocks(
-                    &[],
-                    turn_thinking_blocks,
-                    pass_thinking,
-                    index == 0,
-                );
-                if !round.text.trim().is_empty() {
-                    assistant_blocks.push(serde_json::json!({ "type": "text", "text": round.text.trim() }));
-                }
-                assistant_blocks.extend(anthropic_tool_round_assistant_blocks(
-                    &round.calls,
-                    &[],
-                    false,
-                    false,
-                ));
-                msgs.push(serde_json::json!({ "role": "assistant", "content": assistant_blocks }));
-
-                let mut content: Vec<serde_json::Value> = round
-                    .calls
-                    .iter()
-                    .zip(round.results.iter())
-                    .map(|(tc, result)| {
-                        serde_json::json!({
-                            "type": "tool_result",
-                            "tool_use_id": tc.id,
-                            "content": serde_json::to_string(result).unwrap_or_else(|_| "null".to_string()),
-                        })
-                    })
-                    .collect();
-                if force_final {
-                    content.push(serde_json::json!({ "type": "text", "text": FINAL_NOTICE }));
-                }
-                msgs.push(serde_json::json!({ "role": "user", "content": content }));
-            }
-            if force_final { body["tool_choice"] = serde_json::json!({ "type": "none" }); }
-        }
-        "google" => {
-            let contents = body["contents"].as_array_mut().expect("google body has contents");
-            for round in rounds {
-                let mut call_parts: Vec<serde_json::Value> = Vec::new();
-                if !round.text.trim().is_empty() {
-                    call_parts.push(serde_json::json!({ "text": round.text.trim() }));
-                }
-                call_parts.extend(round.calls.iter().map(|tc| {
-                    serde_json::json!({
-                        "functionCall": {
-                            "name": tc.function.name,
-                            "args": serde_json::from_str::<serde_json::Value>(&tc.function.arguments)
-                                .unwrap_or_else(|_| serde_json::json!({})),
-                        }
-                    })
-                }));
-                contents.push(serde_json::json!({ "role": "model", "parts": call_parts }));
-
-                // Gemini REST API 要求 functionResponse 部分的 role 必须是
-                // "user"，不能是 "function"——模型角色是 "model"，用户输入是 "user"。
-                let mut parts: Vec<serde_json::Value> = round
-                    .calls
-                    .iter()
-                    .zip(round.results.iter())
-                    .map(|(tc, result)| {
-                        serde_json::json!({
-                            "functionResponse": {
-                                "name": tc.function.name,
-                                "response": result,
-                            }
-                        })
-                    })
-                    .collect();
-                if force_final {
-                    parts.push(serde_json::json!({ "text": FINAL_NOTICE }));
-                }
-                contents.push(serde_json::json!({ "role": "user", "parts": parts }));
-            }
-            if force_final { body["toolConfig"] = serde_json::json!({ "functionCallingConfig": { "mode": "NONE" } }); }
-        }
-        _ => {
-            let msgs = body["messages"].as_array_mut().expect("openai-shaped body has messages");
-            for round in rounds {
-                let tool_calls_json: Vec<_> = round
-                    .calls
-                    .iter()
-                    .map(|tc| {
-                        serde_json::json!({
-                            "id": tc.id,
-                            "type": "function",
-                            "function": {
-                                "name": tc.function.name,
-                                "arguments": tc.function.arguments,
-                            }
-                        })
-                    })
-                    .collect();
-
-                msgs.push(serde_json::json!({
-                    "role": "assistant",
-                    "content": if round.text.trim().is_empty() {
-                        serde_json::Value::Null
-                    } else {
-                        serde_json::json!(round.text.trim())
-                    },
-                    "tool_calls": tool_calls_json,
-                }));
-
-                for (tc, result) in round.calls.iter().zip(round.results.iter()) {
-                    msgs.push(serde_json::json!({
-                        "role": "tool",
-                        "tool_call_id": tc.id,
-                        "content": serde_json::to_string(result).unwrap_or_else(|_| "null".to_string()),
-                    }));
-                }
-            }
-            if force_final {
-                msgs.push(serde_json::json!({ "role": "user", "content": FINAL_NOTICE }));
-                body["tool_choice"] = serde_json::json!("none");
-            }
-        }
+        "anthropic" => providers::anthropic::append_continuation_rounds(
+            &mut body, rounds, turn_thinking_blocks, pass_thinking, force_final,
+        ),
+        "google" => providers::google::append_continuation_rounds(
+            &mut body, rounds, turn_thinking_blocks, pass_thinking, force_final,
+        ),
+        _ => providers::openai::append_continuation_rounds(
+            &mut body, rounds, turn_thinking_blocks, pass_thinking, force_final,
+        ),
     }
     append_skill_tools(&mut body, provider, autonomous_skills);
     body
 }
 
+/// 不携带思考块的续写请求体。生产路径已统一走
+/// `build_continuation_body_with_thinking`，这里只剩测试在用（保留它是为了
+/// 让「不回传思考」这一档仍有直接的覆盖），所以按测试专用编译条件收窄。
+#[cfg(test)]
 pub(crate) fn build_continuation_body(
     provider: &str,
     model: &str,

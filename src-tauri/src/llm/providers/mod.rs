@@ -32,11 +32,15 @@ pub(crate) mod siliconflow;
 pub(crate) mod yi;
 pub(crate) mod zhipu;
 
-pub(crate) use anthropic::{
-    anthropic_assistant_blocks, anthropic_tool_round_assistant_blocks,
-    apply_anthropic_thinking_beta,
-};
+pub(crate) use anthropic::apply_anthropic_thinking_beta;
+/// 生产路径已由 `providers::anthropic::append_continuation_rounds` 内部调用，
+/// 这里只为单元测试直接验证块拼装逻辑而重新导出。
+#[cfg(test)]
+pub(crate) use anthropic::anthropic_tool_round_assistant_blocks;
 pub(crate) use google::google_thinking_config;
+
+/// 工具轮次用尽的收尾提示。三种线格式共用同一段文案，放在这里避免三份拷贝漂移。
+pub(crate) const FINAL_NOTICE: &str = "工具调用次数已达上限。现在禁止再调用任何工具；请仅基于已有结果给出最终回答，并明确列出仍未完成或无法确认的工作。";
 
 /// 这家服务商在界面上是否有「思考开/关」按钮。
 pub(crate) fn provider_has_thinking_switch(provider: &str) -> bool {
