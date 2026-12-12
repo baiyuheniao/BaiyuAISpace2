@@ -214,3 +214,139 @@ pub(crate) fn stop_reason_value(json: &serde_json::Value) -> Option<&serde_json:
         .first()?
         .get("finishReason")
 }
+
+pub(crate) fn native_messages(messages: &[ChatMessage], _pass_thinking: bool) -> Vec<serde_json::Value> {
+    messages
+        .iter()
+        .filter(|m| m.role != "system")
+        .map(|m| {
+            let role = if m.role == "assistant" { "model" } else { "user" };
+            if role == "user" && !m.images.is_empty() {
+                let mut parts: Vec<serde_json::Value> = vec![];
+                if !m.content.is_empty() {
+                    parts.push(serde_json::json!({"text": m.content}));
+                }
+                for img in &m.images {
+                    parts.push(serde_json::json!({
+                        "inline_data": {"mime_type": img.media_type, "data": img.data}
+                    }));
+                }
+                serde_json::json!({ "role": "user", "parts": parts })
+            } else {
+                serde_json::json!({ "role": role, "parts": [{ "text": m.content }] })
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn append_tool_round(
+    native_messages: &mut Vec<serde_json::Value>,
+    calls: &[PendingToolCall],
+    results: &[serde_json::Value],
+    _raw_blocks: Option<&[serde_json::Value]>,
+) {
+    let call_parts: Vec<_> = calls
+        .iter()
+        .map(|c| serde_json::json!({ "functionCall": { "name": c.name, "args": c.arguments } }))
+        .collect();
+    native_messages.push(serde_json::json!({ "role": "model", "parts": call_parts }));
+
+    let response_parts: Vec<_> = calls
+        .iter()
+        .zip(results.iter())
+        .map(|(c, r)| serde_json::json!({ "functionResponse": { "name": c.name, "response": r } }))
+        .collect();
+    // Gemini REST API 要求 functionResponse 部分的 role 必须是 "user"。
+    native_messages.push(serde_json::json!({ "role": "user", "parts": response_parts }));
+}
+
+pub(crate) fn append_text_reply(
+    native_messages: &mut Vec<serde_json::Value>,
+    text: &str,
+    _thinking: Option<&TurnThinking>,
+) {
+    native_messages.push(serde_json::json!({ "role": "model", "parts": [{ "text": text }] }))
+}
+
+pub(crate) fn append_continuation_rounds(
+    body: &mut serde_json::Value,
+    rounds: &[ToolRound],
+    _turn_thinking_blocks: &[serde_json::Value],
+    _pass_thinking: bool,
+    force_final: bool,
+) {
+    let contents = body["contents"].as_array_mut().expect("google body has contents");
+    for round in rounds {
+        let mut call_parts: Vec<serde_json::Value> = Vec::new();
+        if !round.text.trim().is_empty() {
+            call_parts.push(serde_json::json!({ "text": round.text.trim() }));
+        }
+        call_parts.extend(round.calls.iter().map(|tc| {
+            serde_json::json!({
+                "functionCall": {
+                    "name": tc.function.name,
+                    "args": serde_json::from_str::<serde_json::Value>(&tc.function.arguments)
+                        .unwrap_or_else(|_| serde_json::json!({})),
+                }
+            })
+        }));
+        contents.push(serde_json::json!({ "role": "model", "parts": call_parts }));
+
+        // Gemini REST API 要求 functionResponse 部分的 role 必须是
+        // "user"，不能是 "function"——模型角色是 "model"，用户输入是 "user"。
+        let mut parts: Vec<serde_json::Value> = round
+            .calls
+            .iter()
+            .zip(round.results.iter())
+            .map(|(tc, result)| {
+                serde_json::json!({
+                    "functionResponse": {
+                        "name": tc.function.name,
+                        "response": result,
+                    }
+                })
+            })
+            .collect();
+        if force_final {
+            parts.push(serde_json::json!({ "text": FINAL_NOTICE }));
+        }
+        contents.push(serde_json::json!({ "role": "user", "parts": parts }));
+    }
+    if force_final { body["toolConfig"] = serde_json::json!({ "functionCallingConfig": { "mode": "NONE" } }); }
+}
+
+pub(crate) fn append_skill_tools(body: &mut serde_json::Value, autonomous_skills: &[Skill]) {
+    let describe = |skill: &Skill| -> String {
+        format!(
+            "调用「{}」技能：{}。如果当前任务和这个技能相关，调用它获取具体操作指南。",
+            skill.name, skill.description
+        )
+    };
+
+    let declarations: Vec<_> = autonomous_skills
+        .iter()
+        .map(|skill| {
+            serde_json::json!({
+                "name": format!("skill__{}", skill.id),
+                "description": describe(skill),
+                "parameters": { "type": "object", "properties": {} }
+            })
+        })
+        .collect();
+
+    // Gemini 把所有函数声明都放在同一个
+    // `tools[0].functionDeclarations` 数组里，而不是一个 tool 对象
+    // 对应一条记录，所以这里要合并进那个嵌套数组，而不是往顶层
+    // `tools` 里追加新条目。
+    let merged = body
+        .get_mut("tools")
+        .and_then(|t| t.as_array_mut())
+        .and_then(|arr| arr.first_mut())
+        .and_then(|first| first.get_mut("functionDeclarations"))
+        .and_then(|d| d.as_array_mut());
+
+    match merged {
+        Some(existing) => existing.extend(declarations),
+        None => body["tools"] = serde_json::json!([{ "functionDeclarations": declarations }]),
+    }
+}

@@ -244,3 +244,156 @@ pub(crate) fn stop_reason_value(json: &serde_json::Value) -> Option<&serde_json:
         .first()?
         .get("finish_reason")
 }
+
+pub(crate) fn native_messages(messages: &[ChatMessage], pass_thinking: bool) -> Vec<serde_json::Value> {
+    messages
+        .iter()
+        .map(|m| {
+            if m.role == "user" && !m.images.is_empty() {
+                // OpenAI 兼容的图片格式：image_url 内嵌 data URL
+                let mut content: Vec<serde_json::Value> = vec![];
+                if !m.content.is_empty() {
+                    content.push(serde_json::json!({"type": "text", "text": m.content}));
+                }
+                for img in &m.images {
+                    let data_uri = format!("data:{};base64,{}", img.media_type, img.data);
+                    content.push(serde_json::json!({
+                        "type": "image_url",
+                        "image_url": {"url": data_uri}
+                    }));
+                }
+                serde_json::json!({ "role": m.role, "content": content })
+            } else if m.role == "assistant" && pass_thinking {
+                // 历史思考回传（OpenAI 系）：assistant 消息带上 reasoning_content
+                let mut msg = serde_json::json!({ "role": m.role, "content": m.content });
+                if let Some(thinking) = m.thinking.as_deref().filter(|t| !t.trim().is_empty()) {
+                    msg["reasoning_content"] = serde_json::json!(thinking);
+                }
+                msg
+            } else {
+                serde_json::json!({ "role": m.role, "content": m.content })
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn append_tool_round(
+    native_messages: &mut Vec<serde_json::Value>,
+    calls: &[PendingToolCall],
+    results: &[serde_json::Value],
+    _raw_blocks: Option<&[serde_json::Value]>,
+) {
+    let tool_calls_json: Vec<_> = calls
+        .iter()
+        .map(|c| {
+            serde_json::json!({
+                "id": c.id,
+                "type": "function",
+                "function": {
+                    "name": c.name,
+                    "arguments": serde_json::to_string(&c.arguments).unwrap_or_else(|_| "{}".to_string()),
+                }
+            })
+        })
+        .collect();
+    native_messages.push(serde_json::json!({
+        "role": "assistant", "content": serde_json::Value::Null, "tool_calls": tool_calls_json,
+    }));
+    for (c, r) in calls.iter().zip(results.iter()) {
+        native_messages.push(serde_json::json!({
+            "role": "tool",
+            "tool_call_id": c.id,
+            "content": serde_json::to_string(r).unwrap_or_else(|_| "null".to_string()),
+        }));
+    }
+}
+
+pub(crate) fn append_text_reply(
+    native_messages: &mut Vec<serde_json::Value>,
+    text: &str,
+    thinking: Option<&TurnThinking>,
+) {
+    let mut message = serde_json::json!({ "role": "assistant", "content": text });
+    if let Some(t) = thinking {
+        if let Some(thinking_text) = t.text.as_deref().filter(|s| !s.trim().is_empty()) {
+            message["reasoning_content"] = serde_json::json!(thinking_text);
+        }
+    }
+    native_messages.push(message);
+}
+
+pub(crate) fn append_continuation_rounds(
+    body: &mut serde_json::Value,
+    rounds: &[ToolRound],
+    _turn_thinking_blocks: &[serde_json::Value],
+    _pass_thinking: bool,
+    force_final: bool,
+) {
+    let msgs = body["messages"].as_array_mut().expect("openai-shaped body has messages");
+    for round in rounds {
+        let tool_calls_json: Vec<_> = round
+            .calls
+            .iter()
+            .map(|tc| {
+                serde_json::json!({
+                    "id": tc.id,
+                    "type": "function",
+                    "function": {
+                        "name": tc.function.name,
+                        "arguments": tc.function.arguments,
+                    }
+                })
+            })
+            .collect();
+
+        msgs.push(serde_json::json!({
+            "role": "assistant",
+            "content": if round.text.trim().is_empty() {
+                serde_json::Value::Null
+            } else {
+                serde_json::json!(round.text.trim())
+            },
+            "tool_calls": tool_calls_json,
+        }));
+
+        for (tc, result) in round.calls.iter().zip(round.results.iter()) {
+            msgs.push(serde_json::json!({
+                "role": "tool",
+                "tool_call_id": tc.id,
+                "content": serde_json::to_string(result).unwrap_or_else(|_| "null".to_string()),
+            }));
+        }
+    }
+    if force_final {
+        msgs.push(serde_json::json!({ "role": "user", "content": FINAL_NOTICE }));
+        body["tool_choice"] = serde_json::json!("none");
+    }
+}
+
+pub(crate) fn append_skill_tools(body: &mut serde_json::Value, autonomous_skills: &[Skill]) {
+    let describe = |skill: &Skill| -> String {
+        format!(
+            "调用「{}」技能：{}。如果当前任务和这个技能相关，调用它获取具体操作指南。",
+            skill.name, skill.description
+        )
+    };
+
+    let skill_tools: Vec<_> = autonomous_skills
+        .iter()
+        .map(|skill| {
+            serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": format!("skill__{}", skill.id),
+                    "description": describe(skill),
+                    "parameters": { "type": "object", "properties": {} }
+                }
+            })
+        })
+        .collect();
+
+    match body.get_mut("tools").and_then(|t| t.as_array_mut()) {
+        Some(existing) => existing.extend(skill_tools),
+        None => body["tools"] = serde_json::json!(skill_tools),
+    }
+}
