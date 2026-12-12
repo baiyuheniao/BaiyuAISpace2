@@ -531,7 +531,7 @@ async fn call_mcp_tools_stdio(server: &MCPServer) -> Result<Vec<MCPTool>, MCPErr
         .stdin(Stdio::piped())
         .stderr(Stdio::piped())
         .envs(&server.env);
-    crate::commands::local_model::hide_console_window(&mut cmd);
+    crate::util::hide_console_window(&mut cmd);
     let mut child = cmd.spawn().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             MCPError::LaunchError(friendly_missing_runtime_message(&server.command))
@@ -1147,7 +1147,7 @@ async fn call_mcp_tool_stdio(
         .stdin(Stdio::piped())
         .stderr(Stdio::piped())
         .envs(&server.env);
-    crate::commands::local_model::hide_console_window(&mut cmd);
+    crate::util::hide_console_window(&mut cmd);
     let mut child = cmd.spawn().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             MCPError::LaunchError(friendly_missing_runtime_message(&server.command))

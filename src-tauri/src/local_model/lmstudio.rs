@@ -13,11 +13,12 @@
 //! 无头/静默安装方式，所以本模块自始至终只跟一个已经在运行的服务器通信——
 //! 它从不尝试安装或启动 LM Studio 本身。
 
+use super::*;
+
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 
-use super::local_model::friendly_err;
 
 // ============ 类型定义 ============
 
