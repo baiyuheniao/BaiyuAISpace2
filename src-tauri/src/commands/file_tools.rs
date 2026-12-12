@@ -1,5 +1,5 @@
 //! 内置文件工具：授权必须在后端执行，绝不信任模型给出的路径。
-use crate::commands::mcp::MCPTool;
+use crate::mcp::MCPTool;
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{Component, Path, PathBuf};

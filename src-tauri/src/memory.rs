@@ -1,5 +1,5 @@
 //! 场景无关的分层记忆。原始聊天仍由原数据库保存；这里仅存脱敏副本、提炼和审计。
-use crate::commands::mcp::MCPTool;
+use crate::mcp::MCPTool;
 use crate::llm;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};

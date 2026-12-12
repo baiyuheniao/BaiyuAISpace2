@@ -8,7 +8,7 @@
 //! 支持读取用户在文件选择器中明确选中的路径。MCP 凭证、环境变量值和请求头绝不
 //! 导入；所有导入的 MCP 默认禁用，必须由用户检查后再启用。
 
-use crate::commands::mcp::{MCPServer, MCPServerType};
+use crate::mcp::{MCPServer, MCPServerType};
 use crate::commands::skills::{skill_resources_dir, Skill};
 use crate::db::DbState;
 use serde::{Deserialize, Serialize};
