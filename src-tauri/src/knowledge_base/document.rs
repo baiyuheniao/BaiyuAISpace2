@@ -3,7 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use super::types::*;
-use crate::commands::local_model::hide_console_window;
+use crate::util::hide_console_window;
 use sha2::{Digest, Sha256};
 use std::path::Path;
 

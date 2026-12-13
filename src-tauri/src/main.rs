@@ -26,11 +26,13 @@
 mod commands;
 mod db;
 mod knowledge_base;
+mod local_model;
 mod mcp;
 mod llm;
 mod scheduler;
 mod secure_storage;
 mod types;
+mod util;
 mod workspace;
 mod workspace_smoke_test;
 mod memory;
@@ -400,26 +402,26 @@ fn main() {
             commands::subscription::disconnect_subscription,
             commands::subscription::query_subscription_quota,
             // 本地模型相关命令
-            commands::local_model::list_local_models,
-            commands::local_model::pull_local_model,
-            commands::local_model::delete_local_model,
-            commands::local_model::get_model_sources_cmd,
-            commands::local_model::get_ollama_version,
+            local_model::list_local_models,
+            local_model::pull_local_model,
+            local_model::delete_local_model,
+            local_model::get_model_sources_cmd,
+            local_model::get_ollama_version,
             // Ollama 安装与服务管理
-            commands::local_model::detect_ollama_installation,
-            commands::local_model::start_ollama_service,
-            commands::local_model::stop_ollama_service,
-            commands::local_model::get_ollama_service_status,
-            commands::local_model::download_ollama,
-            commands::local_model::install_ollama,
-            commands::local_model::search_ollama_models,
-            commands::local_model::get_ollama_download_mirrors_cmd,
+            local_model::detect_ollama_installation,
+            local_model::start_ollama_service,
+            local_model::stop_ollama_service,
+            local_model::get_ollama_service_status,
+            local_model::download_ollama,
+            local_model::install_ollama,
+            local_model::search_ollama_models,
+            local_model::get_ollama_download_mirrors_cmd,
             // LM Studio 相关命令
-            commands::lmstudio::check_lmstudio_status,
-            commands::lmstudio::list_lmstudio_models,
-            commands::lmstudio::pull_lmstudio_model,
-            commands::lmstudio::load_lmstudio_model,
-            commands::lmstudio::unload_lmstudio_model,
+            local_model::check_lmstudio_status,
+            local_model::list_lmstudio_models,
+            local_model::pull_lmstudio_model,
+            local_model::load_lmstudio_model,
+            local_model::unload_lmstudio_model,
             // Skill 相关命令
             commands::skills::save_skill,
             commands::skills::list_skills,
@@ -721,7 +723,7 @@ async fn save_session_cmd(
     db_state: tauri::State<'_, DbState>,
 ) -> Result<(), String> {
     let db = db_state.0.lock().await;
-    db.save_session(&session).map_err(|e| commands::local_model::friendly_err("保存会话失败，请重试", e))
+    db.save_session(&session).map_err(|e| util::friendly_err("保存会话失败，请重试", e))
 }
 
 #[tauri::command]
@@ -732,7 +734,7 @@ async fn save_message_cmd(
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
     let db = db_state.0.lock().await;
-    db.save_message(&session_id, &message).map_err(|e| commands::local_model::friendly_err("保存消息失败，请重试", e))?;
+    db.save_message(&session_id, &message).map_err(|e| util::friendly_err("保存消息失败，请重试", e))?;
     let directory: Option<String>=db.conn.query_row("SELECT working_directory FROM sessions WHERE id=?1",[&session_id],|r|r.get(0)).unwrap_or(None);
     drop(db);
     if message.error.is_none() && ["user","assistant"].contains(&message.role.as_str()) && !message.content.trim().is_empty() {
@@ -748,7 +750,7 @@ async fn get_sessions_cmd(
     db_state: tauri::State<'_, DbState>,
 ) -> Result<Vec<ChatSession>, String> {
     let db = db_state.0.lock().await;
-    db.get_sessions().map_err(|e| commands::local_model::friendly_err("读取会话列表失败，请重试", e))
+    db.get_sessions().map_err(|e| util::friendly_err("读取会话列表失败，请重试", e))
 }
 
 /// 读取单个会话（含图片/视频附件）。会话列表 `get_sessions_cmd` 不带附件内容。
@@ -758,7 +760,7 @@ async fn get_session_cmd(
     db_state: tauri::State<'_, DbState>,
 ) -> Result<Option<ChatSession>, String> {
     let db = db_state.0.lock().await;
-    db.get_session(&session_id).map_err(|e| commands::local_model::friendly_err("读取会话失败，请重试", e))
+    db.get_session(&session_id).map_err(|e| util::friendly_err("读取会话失败，请重试", e))
 }
 
 #[tauri::command]
@@ -767,7 +769,7 @@ async fn delete_session_cmd(
     db_state: tauri::State<'_, DbState>,
 ) -> Result<(), String> {
     let db = db_state.0.lock().await;
-    db.delete_session(&session_id).map_err(|e| commands::local_model::friendly_err("删除会话失败，请重试", e))
+    db.delete_session(&session_id).map_err(|e| util::friendly_err("删除会话失败，请重试", e))
 }
 
 #[tauri::command]
@@ -776,7 +778,7 @@ async fn delete_message_cmd(
     db_state: tauri::State<'_, DbState>,
 ) -> Result<(), String> {
     let db = db_state.0.lock().await;
-    db.delete_message(&message_id).map_err(|e| commands::local_model::friendly_err("删除消息失败，请重试", e))
+    db.delete_message(&message_id).map_err(|e| util::friendly_err("删除消息失败，请重试", e))
 }
 
 /// 导出对话为文本文件（JSON/TXT）：前端已用 save() 对话框拿到用户选择的落盘路径，
@@ -824,7 +826,7 @@ async fn clear_database_cmd(
     db_state: tauri::State<'_, DbState>,
 ) -> Result<(), String> {
     let db = db_state.0.lock().await;
-    db.clear_all().map_err(|e| commands::local_model::friendly_err("清空数据库失败，请重启应用后重试", e))
+    db.clear_all().map_err(|e| util::friendly_err("清空数据库失败，请重启应用后重试", e))
 }
 
 #[tauri::command]
@@ -838,14 +840,14 @@ fn set_show_hotkey(
     app: tauri::AppHandle,
     state: tauri::State<ShowHotkeyState>,
 ) -> Result<(), String> {
-    let mut current = state.0.lock().map_err(|e| commands::local_model::friendly_err("内部状态异常，请重启应用", e))?;
+    let mut current = state.0.lock().map_err(|e| util::friendly_err("内部状态异常，请重启应用", e))?;
     if *current == accelerator {
         return Ok(());
     }
     // 先注册新快捷键，成功后再解绑旧的——避免注册失败时把原有快捷键也丢了
     app.global_shortcut()
         .register(accelerator.as_str())
-        .map_err(|e| commands::local_model::friendly_err("注册快捷键失败，可能已被其他程序占用", e))?;
+        .map_err(|e| util::friendly_err("注册快捷键失败，可能已被其他程序占用", e))?;
     let _ = app.global_shortcut().unregister(current.as_str());
     *current = accelerator;
     Ok(())

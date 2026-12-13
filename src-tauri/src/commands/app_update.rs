@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 use tauri_plugin_updater::UpdaterExt;
 
-use super::local_model::friendly_err;
+use crate::util::friendly_err;
 
 const GITHUB_RELEASES_API: &str = "https://api.github.com/repos/baiyuheniao/BaiyuAISpace2/releases";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
