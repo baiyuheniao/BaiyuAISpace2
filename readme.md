@@ -345,7 +345,8 @@ BaiyuAISpace2/
 │   ├── workspace/              # Agent Team 后端
 │   │   ├── commands/           # 按职责拆分：agent_loop / approvals / messaging / tools / worktree / state
 │   │   ├── meeting.rs          # 圆桌会议逻辑
-│   │   ├── db.rs
+│   │   ├── db/                 # 存储层，按表分文件：workspaces / agents / tasks /
+│   │   │                       # messages / logs / pending_events
 │   │   └── types.rs
 │   ├── scheduler/              # 定时任务后端
 │   │   ├── commands.rs         # Tauri 命令 + 后台轮询循环
