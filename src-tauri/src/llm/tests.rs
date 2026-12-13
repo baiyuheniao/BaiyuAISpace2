@@ -1604,7 +1604,7 @@ data: {"type":"message_stop"}"#,
         // 使用真实的生产环境工具执行路径（而不是手写的测试夹具），这样这个
         // 测试才能捕捉到 MCP 工具实际返回内容的漂移，而不只是我们以为它会
         // 返回什么。
-        let real_result = crate::commands::mcp::handle_demo_tool_call(
+        let real_result = crate::mcp::handle_demo_tool_call(
             "demo_calculator",
             serde_json::json!({ "a": 3, "b": 4, "operation": "add" }),
             "test-request",
@@ -1668,10 +1668,10 @@ data: {"type":"message_stop"}"#,
         // 模型在看到第一个结果之后，确实可能合理地要求再调用一个工具
         // （finalize_turn 会循环最多 MAX_TOOL_ROUNDS 次）；这里验证第二次
         // 续写请求能正确把两轮结果、以及两轮里模型说过的话都叠加进去。
-        let result_1 = crate::commands::mcp::handle_demo_tool_call(
+        let result_1 = crate::mcp::handle_demo_tool_call(
             "demo_calculator", serde_json::json!({"a": 3, "b": 4, "operation": "add"}), "r1",
         ).await.unwrap();
-        let result_2 = crate::commands::mcp::handle_demo_tool_call(
+        let result_2 = crate::mcp::handle_demo_tool_call(
             "demo_calculator", serde_json::json!({"a": 7, "b": 5, "operation": "multiply"}), "r2",
         ).await.unwrap();
 
