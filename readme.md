@@ -321,7 +321,13 @@ BaiyuAISpace2/
 ├── src-tauri/src/
 │   ├── main.rs                 # 入口：命令注册、DB 初始化、调度循环启动
 │   ├── db.rs                   # 主 SQLite（会话/消息/MCP/Skill 表）
-│   ├── memory.rs               # 记忆系统（memdir/memory.sqlite）
+│   ├── memory/                 # 记忆系统（memdir/memory.sqlite）
+│   │   ├── mod.rs              # 类型定义、MemoryState、脱敏与分词入口
+│   │   ├── store.rs            # 存储层：建库、条目/向量/审计读写
+│   │   ├── retrieval.rs        # 检索：jieba 分词 + BM25 + 向量余弦
+│   │   ├── prompt.rs           # 检索结果拼进系统提示
+│   │   ├── tools.rs            # 暴露给模型的记忆工具
+│   │   └── commands.rs         # Tauri 命令、后台整理（dream）、启动入口
 │   ├── secure_storage.rs       # API 密钥系统密钥链存储
 │   ├── types.rs                # 共享类型定义
 │   ├── workspace_smoke_test.rs # Agent Team 冒烟测试
