@@ -54,22 +54,26 @@ node .Codex/skills/run-baiyuaispace2/driver.mjs eval "document.title"
 node .Codex/skills/run-baiyuaispace2/driver.mjs quit
 ```
 
-`launch` spawns the exe **detached** with
-`WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9333` and
-polls `http://127.0.0.1:9333/json/version` until it responds. Every other
-subcommand is a short-lived process that connects fresh to that CDP port,
-does one thing, and exits — there's no REPL/tmux to manage, since the app
-itself keeps running independently between commands (this environment has
-no `tmux`, which is why the driver is shaped as discrete subcommands
-instead of a REPL). The spawned PID is recorded in `driver.state.json`
-next to the driver, so `quit` only ever kills the instance the driver
-itself started — never an instance you (or the user) launched by hand.
+`launch` copies the exe into a staging folder outside the repo
+(`%LOCALAPPDATA%\BaiyuAISpace-driver\`) and spawns **that** copy
+detached, with
+`WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9333`, then
+polls `http://127.0.0.1:9333/json/version` until it responds. The staging
+step is not cosmetic — see [启动位置](#启动位置必须是-target-以外) below.
+Every other subcommand is a short-lived process that connects fresh to that
+CDP port, does one thing, and exits — there's no REPL/tmux to manage, since
+the app itself keeps running independently between commands (this
+environment has no `tmux`, which is why the driver is shaped as discrete
+subcommands instead of a REPL). The spawned PID is recorded in
+`driver.state.json` next to the driver, so `quit` only ever kills the
+instance the driver itself started — never an instance you (or the user)
+launched by hand.
 
 ### Commands
 
 | command | what it does |
 |---|---|
-| `launch [exe-path]` | spawn the app detached with CDP enabled, wait for port 9333, record PID. Defaults to `src-tauri/target/debug/BaiyuAISpace2.exe` |
+| `launch [exe-path]` | 把 exe 复制到暂存目录后 detached 启动（带 CDP），等 9333 端口，记录 PID。默认用 `src-tauri/target/debug/BaiyuAISpace2.exe` |
 | `screenshot <file>` | `Page.captureScreenshot` → PNG saved to `<file>` |
 | `eval "<js>"` | `Runtime.evaluate` in the page, prints the value |
 | `nav <route>` | sets `location.hash` directly — e.g. `nav mcp`, `nav local-deploy`, `nav knowledge-base`, `nav history`, `nav settings`, `nav ""` for chat |
@@ -98,6 +102,24 @@ No automated test suite exists in this repo (no `test` script in
 
 ## Gotchas
 
+- **启动位置：必须是 target 以外。** 直接在 `src-tauri/target/debug/` 或
+  `target/release/` 里启动 exe，WebView2 的浏览器进程会在启动阶段崩溃
+  （事件日志：`msedgewebview2.exe` → `msedge_elf.dll`，异常码 `0x80000003`；
+  对 Rust 一侧表现为 `failed to create webview: WebView2 error:
+  WindowsError(Error { code: HRESULT(0x800700AA), message: "请求的资源在使用中" })`），
+  进程活着但窗口只剩一个 16×16 的空壳，CDP 端口永远不开。
+  把**同一份 exe** 复制到 `%LOCALAPPDATA%` 下的普通目录再启动就一切正常
+  （已做 A/B 对照：同一 exe 仅路径不同；已安装版
+  `%LOCALAPPDATA%\BaiyuAISpace\BaiyuAISpace2.exe` 也正常）。
+  `driver.mjs launch` 已自动做这步暂存，无需手工处理；若手工启动，照做即可：
+  ```powershell
+  $dst = "$env:LOCALAPPDATA\BaiyuAISpace-driver"; New-Item -ItemType Directory -Force $dst | Out-Null
+  Copy-Item src-tauri\target\debug\BaiyuAISpace2.exe $dst -Force
+  $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS='--remote-debugging-port=9333'
+  Start-Process "$dst\BaiyuAISpace2.exe"
+  ```
+  别把这条误判成「WebView2 运行时坏了」：Edge / 其他 WebView2 应用同时是好的，
+  换 profile 目录也没用（新目录会从 `0x800700AA` 变成 `0x8000FFFF`）。
 - **Two instances can't share the WebView2 profile.** Launching a second
   `BaiyuAISpace2.exe` while one is already running (debug or release,
   doesn't matter) fails with `failed to create webview: WebView2 error:
@@ -139,8 +161,10 @@ No automated test suite exists in this repo (no `test` script in
   in `%APPDATA%\BaiyuAISpace2\logs\app_<date>.log`: another instance has
   the WebView2 profile locked. Close all `BaiyuAISpace2.exe` and retry.
 - **`driver.mjs launch` exits with "App did not open the CDP port in
-  time"**: same root cause — check `Get-Process -Name BaiyuAISpace2` for
-  a stale instance first.
+  time"**: first check for a stale instance (`Get-Process -Name
+  BaiyuAISpace2`) — but also make sure you're not launching straight from
+  `src-tauri/target/**` (see 启动位置 in Gotchas above; `launch` stages the
+  exe automatically, a hand-rolled `Start-Process target\debug\...` does not).
 - **`driver.mjs screenshot`/`eval`/`click`/`nav` fail with `No page target
   found`**: the app isn't running with the debug port open. Run `launch`
   first, or check `curl http://127.0.0.1:9333/json`.

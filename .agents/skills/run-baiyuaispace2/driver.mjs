@@ -15,13 +15,31 @@
 // file so each subcommand can be a short-lived process.
 
 import { spawn } from "node:child_process";
-import { writeFileSync, readFileSync, existsSync, unlinkSync } from "node:fs";
+import { writeFileSync, readFileSync, existsSync, unlinkSync, mkdirSync, copyFileSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
+import os from "node:os";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const STATE_FILE = path.join(__dirname, "driver.state.json");
 const CDP_PORT = Number(process.env.BAIYU_CDP_PORT || 9333);
+
+// 从 `src-tauri/target/**` 里原地启动时，WebView2 的浏览器进程会在启动阶段崩掉
+// （msedge_elf.dll，异常码 0x80000003；对外表现为 CreateCoreWebView2Environment
+// 返回 0x800700AA「资源在使用中」），窗口只剩一个 16×16 的空壳。把同一份 exe
+// 复制到目标目录之外再启动就一切正常 —— 已用 A/B 对照验证（同一 exe，仅路径不同）。
+// 因此 launch 一律先把 exe 复制到暂存目录再 spawn。
+const STAGE_DIR = path.join(process.env.LOCALAPPDATA || os.tmpdir(), "BaiyuAISpace-driver");
+
+function stageExe(exePath) {
+  mkdirSync(STAGE_DIR, { recursive: true });
+  const staged = path.join(STAGE_DIR, path.basename(exePath));
+  const src = statSync(exePath);
+  const upToDate =
+    existsSync(staged) && statSync(staged).size === src.size && statSync(staged).mtimeMs >= src.mtimeMs;
+  if (!upToDate) copyFileSync(exePath, staged);
+  return staged;
+}
 
 function loadState() {
   if (!existsSync(STATE_FILE)) return {};
@@ -97,7 +115,9 @@ async function cmdLaunch(exePathArg) {
     process.exit(1);
   }
 
-  const child = spawn(exePath, [], {
+  const stagedExe = stageExe(exePath);
+
+  const child = spawn(stagedExe, [], {
     env: { ...process.env, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${CDP_PORT}` },
     detached: true,
     stdio: "ignore",
@@ -106,12 +126,16 @@ async function cmdLaunch(exePathArg) {
 
   const up = await waitForPort(CDP_PORT);
   if (!up) {
-    console.error("App did not open the CDP port in time. Check that no other instance is holding the WebView2 user-data folder (close any other running BaiyuAISpace2.exe and retry).");
+    console.error(
+      "App did not open the CDP port in time. Check that no other instance is holding the WebView2 user-data folder " +
+        "(close any other running BaiyuAISpace2.exe and retry). If the app process is alive but shows a 16x16 empty " +
+        "window, WebView2 failed to start — see the \"启动位置\" section in SKILL.md.",
+    );
     process.exit(1);
   }
 
-  saveState({ pid: child.pid, port: CDP_PORT });
-  console.log(`Launched PID ${child.pid}, CDP ready on port ${CDP_PORT}`);
+  saveState({ pid: child.pid, port: CDP_PORT, exe: exePath, stagedExe });
+  console.log(`Launched PID ${child.pid} (staged from ${exePath}), CDP ready on port ${CDP_PORT}`);
 }
 
 async function cmdQuit() {
