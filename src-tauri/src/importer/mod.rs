@@ -9,7 +9,7 @@
 //! 导入；所有导入的 MCP 默认禁用，必须由用户检查后再启用。
 
 use crate::mcp::{MCPServer, MCPServerType};
-use crate::commands::skills::{skill_resources_dir, Skill};
+use crate::skills::{skill_resources_dir, Skill};
 use crate::db::DbState;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};

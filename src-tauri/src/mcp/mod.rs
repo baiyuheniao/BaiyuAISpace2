@@ -17,7 +17,7 @@
  * - HTTP: HTTP API
  */
 
-use crate::commands::constants::{MCP_HTTP_TIMEOUT, MCP_STDIO_TIMEOUT, MCP_TOOL_CALL_TIMEOUT};
+use crate::constants::{MCP_HTTP_TIMEOUT, MCP_STDIO_TIMEOUT, MCP_TOOL_CALL_TIMEOUT};
 use crate::db::DbState;
 use once_cell::sync::Lazy;
 use std::collections::HashMap;
@@ -47,6 +47,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 pub(crate) mod types;
 pub(crate) mod client;
 pub(crate) mod builtin;
+pub(crate) mod file_tools;
 pub(crate) mod approvals;
 pub(crate) mod commands;
 

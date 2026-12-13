@@ -11,7 +11,7 @@ use crate::llm::{
     PendingToolCall, TurnOutcome, TurnResult, TurnThinking,
 };
 use crate::mcp::{call_mcp_tool, get_all_mcp_tools, MCPTool};
-use crate::commands::file_tools::{self, FileAccessRule};
+use crate::mcp::file_tools::{self, FileAccessRule};
 use crate::db::DbState;
 use crate::knowledge_base::commands::{search_knowledge_base, KbState};
 use crate::knowledge_base::retrieval::build_context as build_rag_context;
