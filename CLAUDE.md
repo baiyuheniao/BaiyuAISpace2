@@ -56,7 +56,7 @@ pnpm format                        # prettier
   沉淀在 `docs/api-manuals/`，改对接代码前先读对应手册（系统性核对用 `audit-llm-providers` skill）。
 - `main.rs` 注册所有 command 并 `app.manage()` 各领域 state（DbState、KbState、
   WorkspaceState 等）；新增 command 记得两处都登记。
-- `db.rs` 是主 SQLite 层；knowledge_base 和 workspace 各有自己的 `db.rs`。
+- `db/` 是主 SQLite 层（`mod.rs` 放 Database/DbState 与建表迁移，其余文件按表分）；knowledge_base 和 workspace 各有自己的 `db.rs`。
   API 密钥走 `secure_storage.rs` 本地加密，不进普通表。
 - 前端路由是 hash 模式（`createWebHashHistory`）；Pinia 用 persistedstate 持久化。
 

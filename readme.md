@@ -320,7 +320,13 @@ BaiyuAISpace2/
 │   └── router/index.ts
 ├── src-tauri/src/
 │   ├── main.rs                 # 入口：命令注册、DB 初始化、调度循环启动
-│   ├── db.rs                   # 主 SQLite（会话/消息/MCP/Skill 表）
+│   ├── db/                     # 主 SQLite（sessions/messages/MCP/Skill 表）
+│   │   ├── mod.rs              # Database 实例、建表/迁移、DbState、清空
+│   │   ├── sessions.rs         # 会话增删查
+│   │   ├── messages.rs         # 消息与图片/视频附件
+│   │   ├── compaction.rs       # 上下文压缩快照
+│   │   ├── mcp_servers.rs      # MCP 服务器配置
+│   │   └── skills.rs           # Skill
 │   ├── memory.rs               # 记忆系统（memdir/memory.sqlite）
 │   ├── secure_storage.rs       # API 密钥系统密钥链存储
 │   ├── types.rs                # 共享类型定义
