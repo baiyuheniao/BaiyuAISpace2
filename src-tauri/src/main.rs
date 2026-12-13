@@ -26,6 +26,7 @@
 mod commands;
 mod db;
 mod knowledge_base;
+mod mcp;
 mod llm;
 mod scheduler;
 mod secure_storage;
@@ -43,7 +44,7 @@ use workspace::commands::{
     WorkspaceState, PendingProposals, PendingSleepRequests, PendingRoundsRequests, PendingQuestions, PendingToolApprovals,
     WakeRateState, AutoPauseState, init_workspace_tables,
 };
-use commands::mcp::{PendingChatQuestions, PendingChatToolApprovals};
+use mcp::{PendingChatQuestions, PendingChatToolApprovals};
 use workspace::meeting::MeetingsState;
 use scheduler::init_scheduler_tables;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -372,16 +373,16 @@ fn main() {
             knowledge_base::commands::search_knowledge_base,
             knowledge_base::commands::read_document_for_context,
             // MCP 相关命令
-            commands::mcp::create_mcp_server,
-            commands::mcp::list_mcp_servers,
-            commands::mcp::delete_mcp_server,
-            commands::mcp::get_mcp_tools,
-            commands::mcp::get_all_mcp_tools,
-            commands::mcp::call_mcp_tool,
-            commands::mcp::resolve_chat_question,
-            commands::mcp::resolve_chat_tool_approval,
-            commands::mcp::set_builtin_fetch_allow_local_network,
-            commands::mcp::test_mcp_connection,
+            mcp::create_mcp_server,
+            mcp::list_mcp_servers,
+            mcp::delete_mcp_server,
+            mcp::get_mcp_tools,
+            mcp::get_all_mcp_tools,
+            mcp::call_mcp_tool,
+            mcp::resolve_chat_question,
+            mcp::resolve_chat_tool_approval,
+            mcp::set_builtin_fetch_allow_local_network,
+            mcp::test_mcp_connection,
             // Agent 配置迁移中心：仅在用户触发时发现常见来源，导入的 MCP 默认禁用
             commands::importer::detect_agent_import_sources,
             commands::importer::preview_agent_import,

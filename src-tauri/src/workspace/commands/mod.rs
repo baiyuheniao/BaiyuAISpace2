@@ -10,7 +10,7 @@ use crate::llm::{
     run_turn_with_cancel, supports_thinking_passthrough, ChatMessage, ImageAttachment,
     PendingToolCall, TurnOutcome, TurnResult, TurnThinking,
 };
-use crate::commands::mcp::{call_mcp_tool, get_all_mcp_tools, MCPTool};
+use crate::mcp::{call_mcp_tool, get_all_mcp_tools, MCPTool};
 use crate::commands::file_tools::{self, FileAccessRule};
 use crate::db::DbState;
 use crate::knowledge_base::commands::{search_knowledge_base, KbState};

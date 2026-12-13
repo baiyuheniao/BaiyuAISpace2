@@ -16,7 +16,7 @@ use crate::commands::constants::{
     DEFAULT_LLM_RETRY_COUNT, DEFAULT_LLM_RETRY_INTERVAL_SECS, LLM_CONNECT_TIMEOUT,
     LLM_REQUEST_TIMEOUT, LLM_STREAM_READ_TIMEOUT,
 };
-use crate::commands::mcp::{get_all_mcp_tools, call_mcp_tool_with_context, BuiltinToolContext, MCPTool};
+use crate::mcp::{get_all_mcp_tools, call_mcp_tool_with_context, BuiltinToolContext, MCPTool};
 use crate::commands::file_tools::{self, FileAccessRule};
 use crate::commands::skills::{read_skill_resource_text, Skill};
 use crate::db::DbState;

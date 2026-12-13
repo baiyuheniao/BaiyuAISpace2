@@ -7,5 +7,5 @@
 // 类型的权威定义仍然放在各自的领域模块里；这里只做重新导出。
 pub use crate::llm::{ChatMessage, ChatSession};
 pub use crate::llm::ContextCompaction;
-pub use crate::commands::mcp::{MCPServer, MCPServerType};
+pub use crate::mcp::{MCPServer, MCPServerType};
 pub use crate::commands::skills::Skill;
