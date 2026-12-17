@@ -22,8 +22,8 @@ import { open as openExternalUrl } from "@tauri-apps/plugin-shell";
 import router from "./router";
 import App from "./App.vue";
 
-// 字体：中文标题 Noto Serif SC（衬线），正文 Inter（无衬线）
-import "@fontsource-variable/inter";
+// 字体：中文标题 Noto Serif SC（衬线），正文 Allo（无衬线）
+import "allo-font";
 import "@fontsource-variable/noto-serif-sc";
 
 // 全局样式（黑白编辑设计系统）

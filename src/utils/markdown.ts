@@ -25,7 +25,7 @@ mermaid.initialize({
   // neutral 主题为灰度配色，契合黑白设计系统
   theme: "neutral",
   securityLevel: "loose",
-  fontFamily: '"Inter Variable", "Inter", system-ui, sans-serif',
+  fontFamily: '"Allo", system-ui, sans-serif',
 });
 
 // DOMPurify 默认的 URI 安全校验会把 srcdoc 这种"值不是 URL 而是一整段

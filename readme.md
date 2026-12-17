@@ -141,7 +141,7 @@
 
 - [x] **API 密钥加密存储**：Windows Credential Manager / macOS Keychain / Linux Secret Service
 - [x] **日志系统**：按日期落盘（`%APPDATA%/BaiyuAISpace2/logs`），设置页一键导出
-- [x] **黑白编辑设计系统**：纯黑白配色、衬线中文标题（Noto Serif SC）+ Inter 正文、滚动揭示动效，字体本地打包离线可用
+- [x] **黑白编辑设计系统**：纯黑白配色、衬线中文标题（Noto Serif SC）+ Allo 正文、滚动揭示动效，字体本地打包离线可用
 
 ### 开发中 / 规划中
 

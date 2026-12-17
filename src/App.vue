@@ -32,7 +32,7 @@ import Layout from "@/components/Layout.vue";
 
 // ============ 主题 ============
 
-const fontSans = '"Inter Variable", "Inter", -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif';
+const fontSans = '"Allo", -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif';
 
 // 设置 Store
 const settings = useSettingsStore();
