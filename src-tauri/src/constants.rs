@@ -1,3 +1,9 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! 跨领域共享的超时、重试与延迟常量。
+
 use std::time::Duration;
 
 // 非流式请求在生成完成前服务器不发任何字节，无法用读间隔超时兜底，

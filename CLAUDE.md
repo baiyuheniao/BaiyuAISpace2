@@ -39,9 +39,10 @@ pnpm format                        # prettier
 | 聊天 / LLM 调用 | `src/views/ChatView.vue` + `src/stores/chat.ts` | `src-tauri/src/llm/` |
 | Agent Team（多 Agent 工作组） | `AgentTeamView.vue` + `stores/workspace.ts` | `src-tauri/src/workspace/` |
 | RAG 知识库 | `KnowledgeBaseView.vue` + `stores/knowledgeBase.ts` | `src-tauri/src/knowledge_base/` |
-| MCP 工具 | `MCPView.vue` + `stores/mcp.ts` | `src-tauri/src/commands/mcp.rs` |
-| 本地部署（Ollama/LM Studio） | `LocalDeployView.vue` + 对应 stores | `commands/local_model.rs`、`lmstudio.rs` |
-| Skill | `SkillsView.vue` + `stores/skills.ts` | `commands/skills.rs` |
+| MCP 工具 | `MCPView.vue` + `stores/mcp.ts` | `mcp/`（含 `builtin.rs`、`file_tools.rs`） |
+| 本地部署（Ollama/LM Studio） | `LocalDeployView.vue` + 对应 stores | `local_model/` |
+| Skill | `SkillsView.vue` + `stores/skills.ts` | `skills/` |
+| 迁移中心 / 订阅连接 | 设置页 | `importer/`、`subscription/` |
 | 定时任务 | `SchedulerView.vue` + `stores/scheduler.ts` | `src-tauri/src/scheduler/` |
 
 关键单点：

@@ -8,4 +8,4 @@
 pub use crate::llm::{ChatMessage, ChatSession};
 pub use crate::llm::ContextCompaction;
 pub use crate::mcp::{MCPServer, MCPServerType};
-pub use crate::commands::skills::Skill;
+pub use crate::skills::Skill;

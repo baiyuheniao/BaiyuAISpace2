@@ -323,7 +323,7 @@ pub async fn download_ollama(
     });
 
     let client = reqwest::Client::builder()
-        .read_timeout(crate::commands::constants::DOWNLOAD_READ_TIMEOUT)
+        .read_timeout(crate::constants::DOWNLOAD_READ_TIMEOUT)
         .connect_timeout(Duration::from_secs(30))
         .build()
         .map_err(|e| friendly_err("创建网络连接失败，请重启应用后重试", e))?;
