@@ -23,8 +23,12 @@
  */
 
 // 引入模块
-mod commands;
+mod app_update;
+mod constants;
 mod db;
+mod importer;
+mod skills;
+mod subscription;
 mod knowledge_base;
 mod local_model;
 mod mcp;
@@ -349,9 +353,9 @@ fn main() {
             llm::supports_thinking,
             llm::supports_thinking_effort,
             // 检测最新版本(设置页手动检测按钮)
-            commands::app_update::check_latest_releases,
+            app_update::check_latest_releases,
             // 检测并安装 Beta 版更新(独立于稳定版 updater 端点)
-            commands::app_update::check_and_install_beta_update,
+            app_update::check_and_install_beta_update,
             // 数据库相关命令
             save_session_cmd,
             save_message_cmd,
@@ -386,21 +390,21 @@ fn main() {
             mcp::set_builtin_fetch_allow_local_network,
             mcp::test_mcp_connection,
             // Agent 配置迁移中心：仅在用户触发时发现常见来源，导入的 MCP 默认禁用
-            commands::importer::detect_agent_import_sources,
-            commands::importer::preview_agent_import,
-            commands::importer::import_mcp_servers,
-            commands::importer::import_skill_directory,
-            commands::importer::scan_project_rule_files,
-            commands::importer::read_project_rule_file,
-            commands::importer::save_project_rule_file,
-            commands::importer::import_project_rule_as_skill,
+            importer::detect_agent_import_sources,
+            importer::preview_agent_import,
+            importer::import_mcp_servers,
+            importer::import_skill_directory,
+            importer::scan_project_rule_files,
+            importer::read_project_rule_file,
+            importer::save_project_rule_file,
+            importer::import_project_rule_as_skill,
             // 订阅连接：复用官方 CLI OAuth 凭证 + 查询订阅额度
-            commands::subscription::detect_subscription_sources,
-            commands::subscription::connect_subscription,
-            commands::subscription::save_subscription_token,
-            commands::subscription::get_subscription_statuses,
-            commands::subscription::disconnect_subscription,
-            commands::subscription::query_subscription_quota,
+            subscription::detect_subscription_sources,
+            subscription::connect_subscription,
+            subscription::save_subscription_token,
+            subscription::get_subscription_statuses,
+            subscription::disconnect_subscription,
+            subscription::query_subscription_quota,
             // 本地模型相关命令
             local_model::list_local_models,
             local_model::pull_local_model,
@@ -423,12 +427,12 @@ fn main() {
             local_model::load_lmstudio_model,
             local_model::unload_lmstudio_model,
             // Skill 相关命令
-            commands::skills::save_skill,
-            commands::skills::list_skills,
-            commands::skills::delete_skill,
-            commands::skills::add_skill_resource_file,
-            commands::skills::remove_skill_resource_file,
-            commands::skills::read_skill_resource_file,
+            skills::save_skill,
+            skills::list_skills,
+            skills::delete_skill,
+            skills::add_skill_resource_file,
+            skills::remove_skill_resource_file,
+            skills::read_skill_resource_file,
             // Agent Team Mode (Workspace) 相关命令
             workspace::commands::workspace_create,
             workspace::commands::workspace_list,

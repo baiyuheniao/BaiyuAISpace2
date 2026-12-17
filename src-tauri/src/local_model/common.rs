@@ -21,7 +21,7 @@ pub(crate) fn create_ollama_client(_base_url: &str) -> reqwest::Result<reqwest::
 /// 本地 Ollama 的 /api/pull，绕开系统代理。
 pub(crate) fn create_download_client() -> reqwest::Result<reqwest::Client> {
     reqwest::Client::builder()
-        .read_timeout(crate::commands::constants::DOWNLOAD_READ_TIMEOUT)
+        .read_timeout(crate::constants::DOWNLOAD_READ_TIMEOUT)
         .connect_timeout(Duration::from_secs(10))
         .no_proxy()
         .build()

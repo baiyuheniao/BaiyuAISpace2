@@ -39,9 +39,10 @@ pnpm format                        # prettier
 | 聊天 / LLM 调用 | `src/views/ChatView.vue` + `src/stores/chat.ts` | `src-tauri/src/llm/` |
 | Agent Team（多 Agent 工作组） | `AgentTeamView.vue` + `stores/workspace.ts` | `src-tauri/src/workspace/` |
 | RAG 知识库 | `KnowledgeBaseView.vue` + `stores/knowledgeBase.ts` | `src-tauri/src/knowledge_base/` |
-| MCP 工具 | `MCPView.vue` + `stores/mcp.ts` | `src-tauri/src/commands/mcp.rs` |
-| 本地部署（Ollama/LM Studio） | `LocalDeployView.vue` + 对应 stores | `commands/local_model.rs`、`lmstudio.rs` |
-| Skill | `SkillsView.vue` + `stores/skills.ts` | `commands/skills.rs` |
+| MCP 工具 | `MCPView.vue` + `stores/mcp.ts` | `mcp/`（含 `builtin.rs`、`file_tools.rs`） |
+| 本地部署（Ollama/LM Studio） | `LocalDeployView.vue` + 对应 stores | `local_model/` |
+| Skill | `SkillsView.vue` + `stores/skills.ts` | `skills/` |
+| 迁移中心 / 订阅连接 | 设置页 | `importer/`、`subscription/` |
 | 定时任务 | `SchedulerView.vue` + `stores/scheduler.ts` | `src-tauri/src/scheduler/` |
 
 关键单点：
@@ -56,7 +57,7 @@ pnpm format                        # prettier
   沉淀在 `docs/api-manuals/`，改对接代码前先读对应手册（系统性核对用 `audit-llm-providers` skill）。
 - `main.rs` 注册所有 command 并 `app.manage()` 各领域 state（DbState、KbState、
   WorkspaceState 等）；新增 command 记得两处都登记。
-- `db.rs` 是主 SQLite 层；knowledge_base 和 workspace 各有自己的 `db.rs`。
+- `db/` 是主 SQLite 层（`mod.rs` 放 Database/DbState 与建表迁移，其余文件按表分）；knowledge_base 和 workspace 各有自己的 `db.rs`。
   API 密钥走 `secure_storage.rs` 本地加密，不进普通表。
 - 前端路由是 hash 模式（`createWebHashHistory`）；Pinia 用 persistedstate 持久化。
 

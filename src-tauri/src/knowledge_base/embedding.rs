@@ -87,7 +87,7 @@ pub async fn generate_embeddings(
 
         if texts.len() > EMBEDDING_BATCH_SIZE {
             tokio::time::sleep(std::time::Duration::from_millis(
-                crate::commands::constants::EMBEDDING_BATCH_DELAY_MS,
+                crate::constants::EMBEDDING_BATCH_DELAY_MS,
             )).await;
         }
     }

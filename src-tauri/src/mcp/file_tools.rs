@@ -1,3 +1,7 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
 //! 内置文件工具：授权必须在后端执行，绝不信任模型给出的路径。
 use crate::mcp::MCPTool;
 use serde_json::{json, Value};
