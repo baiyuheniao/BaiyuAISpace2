@@ -16,7 +16,7 @@ Token 全部定义在 `src/styles/variables.scss`（含中文注释），写样�
   `$ink-faint` #888888、`$surface` #F5F5F5、边框 `1px solid #000`。
   **不使用任何彩色**——成功/警告/错误也只用黑白灰 + 排版层次表达。
 - **字体**：中文标题 `$font-serif`（Noto Serif SC，字重 700）；
-  正文与英文 `$font-sans`（Inter，400–500）；代码 `$font-mono`。
+  正文与英文 `$font-sans`（Allo，400–500）；代码 `$font-mono`。
 - **圆角**：一律 0（直角）。`$radius-*` 全为 0，别绕过它。
 - **动效**：只用 `$ease`（cubic-bezier(0.22,1,0.36,1)），时长 `$duration`
   0.5s / fast 0.3s / slow 0.9s。禁 linear 和 ease-in-out。
