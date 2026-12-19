@@ -245,6 +245,75 @@ pub(crate) fn stop_reason_value(json: &serde_json::Value) -> Option<&serde_json:
         .get("finish_reason")
 }
 
+/// 非流式的 Chat Completions 响应走和流式相同的 `choices[0].finish_reason`。
+pub(crate) fn response_stop_reason(json: &serde_json::Value) -> Option<String> {
+    stop_reason_value(json).and_then(|v| v.as_str()).map(str::to_string)
+}
+
+/// 非流式 Chat Completions 响应的正文部分：有 `tool_calls` 就是工具调用，
+/// 否则取 `message.content`。`allow_reasoning_fallback` 只在上下文压缩路径打开
+/// （某些推理模型会把摘要写进 reasoning 字段），普通聊天绝不能兜底，以免把
+/// 模型思考过程显示给用户。
+pub(crate) fn parse_response(
+    json: &serde_json::Value,
+    allow_reasoning_fallback: bool,
+) -> (TurnOutcome, TurnThinking) {
+    let message = json
+        .get("choices")
+        .and_then(|c| c.as_array())
+        .and_then(|a| a.first())
+        .and_then(|c| c.get("message"))
+        .cloned()
+        .unwrap_or_default();
+    let calls: Vec<PendingToolCall> = message
+        .get("tool_calls")
+        .and_then(|t| t.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|tc| {
+                    let id = tc.get("id").and_then(|v| v.as_str())?.to_string();
+                    let name = tc.get("function").and_then(|f| f.get("name")).and_then(|v| v.as_str())?.to_string();
+                    let args_str = tc.get("function").and_then(|f| f.get("arguments")).and_then(|v| v.as_str()).unwrap_or("{}");
+                    let arguments = serde_json::from_str(args_str).unwrap_or_else(|_| serde_json::json!({}));
+                    Some(PendingToolCall { id, name, arguments })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if !calls.is_empty() {
+        return (TurnOutcome::ToolCalls(calls), reasoning_thinking(&message));
+    }
+    let (text, used_reasoning_fallback) = if allow_reasoning_fallback {
+        extract_compaction_response_text(&message)
+    } else {
+        (
+            message.get("content").and_then(|value| value.as_str()).unwrap_or("").to_string(),
+            false,
+        )
+    };
+    // 某些推理模型会把压缩器要求的摘要错误地只放进 reasoning 字段。
+    // 本分支仅在 compact_chat_context 传 allow_reasoning_fallback=true 时可达。
+    if used_reasoning_fallback {
+        log::warn!(
+            "[LLM] 上下文压缩响应正文为空，改用 {} 字符的 reasoning 字段",
+            text.len()
+        );
+    }
+    (TurnOutcome::Text(text), reasoning_thinking(&message))
+}
+
+/// OpenAI 兼容响应里的思考文本：`reasoning_content`（DeepSeek/Kimi/GLM/Qwen）或
+/// `reasoning`（部分本地模型）。只当文本用（落库 + 回传），不当回复内容。
+pub(crate) fn reasoning_thinking(message: &serde_json::Value) -> TurnThinking {
+    let text = message
+        .get("reasoning_content")
+        .and_then(|value| value.as_str())
+        .or_else(|| message.get("reasoning").and_then(|value| value.as_str()))
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| value.to_string());
+    TurnThinking { text, blocks: Vec::new(), raw_blocks: None }
+}
+
 pub(crate) fn native_messages(messages: &[ChatMessage], pass_thinking: bool) -> Vec<serde_json::Value> {
     messages
         .iter()

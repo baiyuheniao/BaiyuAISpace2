@@ -89,140 +89,15 @@ pub(crate) async fn run_turn_with_cancel(
     let json = with_total_timeout(LLM_REQUEST_TIMEOUT, request_flow).await?;
     // 结束原因：决定这条 Agent 回复是否被截断/拦截（见 stop_reason_is_incomplete）
     let stop_reason = match provider {
-        "anthropic" => json.get("stop_reason").and_then(|v| v.as_str()).map(str::to_string),
-        "google" => json
-            .get("candidates")
-            .and_then(|c| c.as_array())
-            .and_then(|a| a.first())
-            .and_then(|c| c.get("finishReason"))
-            .and_then(|v| v.as_str())
-            .map(str::to_string),
-        _ => json
-            .get("choices")
-            .and_then(|c| c.as_array())
-            .and_then(|a| a.first())
-            .and_then(|c| c.get("finish_reason"))
-            .and_then(|v| v.as_str())
-            .map(str::to_string),
+        "anthropic" => providers::anthropic::response_stop_reason(&json),
+        "google" => providers::google::response_stop_reason(&json),
+        _ => providers::openai::response_stop_reason(&json),
     };
 
-    match provider {
-        "anthropic" => {
-            let blocks = json.get("content").and_then(|c| c.as_array()).cloned().unwrap_or_default();
-            let calls: Vec<PendingToolCall> = blocks
-                .iter()
-                .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("tool_use"))
-                .map(|b| PendingToolCall {
-                    id: b.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
-                    name: b.get("name").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
-                    arguments: b.get("input").cloned().unwrap_or_else(|| serde_json::json!({})),
-                })
-                .collect();
-            if !calls.is_empty() {
-                return Ok(TurnResult {
-                    outcome: TurnOutcome::ToolCalls(calls),
-                    thinking: thinking_from_anthropic_blocks(&blocks),
-                    stop_reason: stop_reason.clone(),
-                });
-            }
-            let text = blocks
-                .iter()
-                .find(|b| b.get("type").and_then(|t| t.as_str()) == Some("text"))
-                .and_then(|b| b.get("text"))
-                .and_then(|t| t.as_str())
-                .unwrap_or("")
-                .to_string();
-            Ok(TurnResult {
-                outcome: TurnOutcome::Text(text),
-                thinking: thinking_from_anthropic_blocks(&blocks),
-                stop_reason,
-            })
-        }
-        "google" => {
-            let parts = json
-                .get("candidates")
-                .and_then(|c| c.as_array())
-                .and_then(|a| a.first())
-                .and_then(|cand| cand.get("content"))
-                .and_then(|c| c.get("parts"))
-                .and_then(|p| p.as_array())
-                .cloned()
-                .unwrap_or_default();
-            let calls: Vec<PendingToolCall> = parts
-                .iter()
-                .filter_map(|p| p.get("functionCall"))
-                .map(|call| PendingToolCall {
-                    id: format!("google_call_{}", Uuid::new_v4()),
-                    name: call.get("name").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
-                    arguments: call.get("args").cloned().unwrap_or_else(|| serde_json::json!({})),
-                })
-                .collect();
-            if !calls.is_empty() {
-                return Ok(TurnResult {
-                    outcome: TurnOutcome::ToolCalls(calls),
-                    thinking: TurnThinking::default(),
-                    stop_reason: stop_reason.clone(),
-                });
-            }
-            let text: String = parts.iter().filter_map(|p| p.get("text").and_then(|t| t.as_str())).collect();
-            Ok(TurnResult {
-                outcome: TurnOutcome::Text(text),
-                thinking: TurnThinking::default(),
-                stop_reason,
-            })
-        }
-        _ => {
-            let message = json
-                .get("choices")
-                .and_then(|c| c.as_array())
-                .and_then(|a| a.first())
-                .and_then(|c| c.get("message"))
-                .cloned()
-                .unwrap_or_default();
-            let calls: Vec<PendingToolCall> = message
-                .get("tool_calls")
-                .and_then(|t| t.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|tc| {
-                            let id = tc.get("id").and_then(|v| v.as_str())?.to_string();
-                            let name = tc.get("function").and_then(|f| f.get("name")).and_then(|v| v.as_str())?.to_string();
-                            let args_str = tc.get("function").and_then(|f| f.get("arguments")).and_then(|v| v.as_str()).unwrap_or("{}");
-                            let arguments = serde_json::from_str(args_str).unwrap_or_else(|_| serde_json::json!({}));
-                            Some(PendingToolCall { id, name, arguments })
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            if !calls.is_empty() {
-                return Ok(TurnResult {
-                    outcome: TurnOutcome::ToolCalls(calls),
-                    thinking: openai_reasoning_thinking(&message),
-                    stop_reason: stop_reason.clone(),
-                });
-            }
-            let (text, used_reasoning_fallback) = if allow_reasoning_fallback {
-                extract_compaction_response_text(&message)
-            } else {
-                (
-                    message.get("content").and_then(|value| value.as_str()).unwrap_or("").to_string(),
-                    false,
-                )
-            };
-            // 某些推理模型会把压缩器要求的摘要错误地只放进 reasoning 字段。
-            // 本函数仅由 compact_chat_context 调用，故可安全兜底；普通聊天绝不能
-            // 复用此逻辑，以免将模型思考过程显示给用户。
-            if used_reasoning_fallback {
-                log::warn!(
-                    "[LLM] 上下文压缩响应正文为空，改用 {} 字符的 reasoning 字段",
-                    text.len()
-                );
-            }
-            Ok(TurnResult {
-                outcome: TurnOutcome::Text(text),
-                thinking: openai_reasoning_thinking(&message),
-                stop_reason,
-            })
-        }
-    }
+    let (outcome, thinking) = match provider {
+        "anthropic" => providers::anthropic::parse_response(&json),
+        "google" => providers::google::parse_response(&json),
+        _ => providers::openai::parse_response(&json, allow_reasoning_fallback),
+    };
+    Ok(TurnResult { outcome, thinking, stop_reason })
 }
