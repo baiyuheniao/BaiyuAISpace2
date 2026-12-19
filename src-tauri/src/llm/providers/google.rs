@@ -215,6 +215,39 @@ pub(crate) fn stop_reason_value(json: &serde_json::Value) -> Option<&serde_json:
         .get("finishReason")
 }
 
+/// 非流式的 `generateContent` 响应走和流式相同的 `candidates[0].finishReason`。
+pub(crate) fn response_stop_reason(json: &serde_json::Value) -> Option<String> {
+    stop_reason_value(json).and_then(|v| v.as_str()).map(str::to_string)
+}
+
+/// 非流式 `generateContent` 响应的正文部分：有 `functionCall` part 就是工具调用，
+/// 否则把所有 `text` part 拼起来（`thought` part 是思考，不算正文）。
+pub(crate) fn parse_response(json: &serde_json::Value) -> (TurnOutcome, TurnThinking) {
+    let parts = json
+        .get("candidates")
+        .and_then(|c| c.as_array())
+        .and_then(|a| a.first())
+        .and_then(|cand| cand.get("content"))
+        .and_then(|c| c.get("parts"))
+        .and_then(|p| p.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let calls: Vec<PendingToolCall> = parts
+        .iter()
+        .filter_map(|p| p.get("functionCall"))
+        .map(|call| PendingToolCall {
+            id: format!("google_call_{}", Uuid::new_v4()),
+            name: call.get("name").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+            arguments: call.get("args").cloned().unwrap_or_else(|| serde_json::json!({})),
+        })
+        .collect();
+    if !calls.is_empty() {
+        return (TurnOutcome::ToolCalls(calls), TurnThinking::default());
+    }
+    let text: String = parts.iter().filter_map(|p| p.get("text").and_then(|t| t.as_str())).collect();
+    (TurnOutcome::Text(text), TurnThinking::default())
+}
+
 pub(crate) fn native_messages(messages: &[ChatMessage], _pass_thinking: bool) -> Vec<serde_json::Value> {
     messages
         .iter()

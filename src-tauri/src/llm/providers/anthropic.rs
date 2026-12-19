@@ -291,6 +291,62 @@ pub(crate) fn stop_reason_value(json: &serde_json::Value) -> Option<&serde_json:
     json.get("delta")?.get("stop_reason")
 }
 
+/// 非流式 `/v1/messages` 响应里的结束原因，直接放在顶层 `stop_reason`。
+pub(crate) fn response_stop_reason(json: &serde_json::Value) -> Option<String> {
+    json.get("stop_reason").and_then(|v| v.as_str()).map(str::to_string)
+}
+
+/// 非流式 `/v1/messages` 响应的正文部分：有 `tool_use` 块就是工具调用，
+/// 否则取第一段 `text` 块（思考块本身不参与正文）。
+pub(crate) fn parse_response(json: &serde_json::Value) -> (TurnOutcome, TurnThinking) {
+    let blocks = json.get("content").and_then(|c| c.as_array()).cloned().unwrap_or_default();
+    let calls: Vec<PendingToolCall> = blocks
+        .iter()
+        .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("tool_use"))
+        .map(|b| PendingToolCall {
+            id: b.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+            name: b.get("name").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+            arguments: b.get("input").cloned().unwrap_or_else(|| serde_json::json!({})),
+        })
+        .collect();
+    if !calls.is_empty() {
+        return (TurnOutcome::ToolCalls(calls), thinking_from_blocks(&blocks));
+    }
+    let text = blocks
+        .iter()
+        .find(|b| b.get("type").and_then(|t| t.as_str()) == Some("text"))
+        .and_then(|b| b.get("text"))
+        .and_then(|t| t.as_str())
+        .unwrap_or("")
+        .to_string();
+    (TurnOutcome::Text(text), thinking_from_blocks(&blocks))
+}
+
+/// 从 Anthropic 的 content 块数组里拆出思考内容：思考块只取 thinking/redacted_thinking
+/// （原样保留，含签名），文本则是把它们拼起来的结果（用于入库和界面）。
+pub(crate) fn thinking_from_blocks(blocks: &[serde_json::Value]) -> TurnThinking {
+    let thinking_blocks: Vec<serde_json::Value> = blocks
+        .iter()
+        .filter(|b| {
+            matches!(
+                b.get("type").and_then(|t| t.as_str()),
+                Some("thinking") | Some("redacted_thinking")
+            )
+        })
+        .cloned()
+        .collect();
+    let text: String = thinking_blocks
+        .iter()
+        .filter_map(|b| b.get("thinking").and_then(|t| t.as_str()))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    TurnThinking {
+        text: if text.trim().is_empty() { None } else { Some(text) },
+        blocks: thinking_blocks,
+        raw_blocks: Some(blocks.to_vec()),
+    }
+}
+
 
 /// Anthropic 的「思考块绑定」beta 头：`thinking.block_binding` 字段只有在
 /// 请求带上这个 beta 值时才会被接受，否则会被当成未知字段直接 400（官方文档

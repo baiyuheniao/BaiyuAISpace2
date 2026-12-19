@@ -66,16 +66,13 @@ pub struct TurnResult {
 //
 // - tool_result: 工具结果的裁剪与展示、轮次预算
 // - finalize: 一轮收尾（正文产出、用量上报）
-// - thinking: 思考块提取（Anthropic blocks / OpenAI reasoning）
 // - run: 工具循环回合的执行与取消
 
 mod finalize;
 mod run;
-mod thinking;
 mod tool_result;
 
 pub(crate) use finalize::*;
 pub(crate) use run::*;
 pub use run::run_turn;
-pub(crate) use thinking::*;
 pub(crate) use tool_result::*;
