@@ -2,118 +2,13 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-use super::types::*;
-use super::db::VectorStore;
-use super::embedding::generate_single_embedding;
-use super::search_text::{build_fts_query, extract_query_terms, keyword_coverage};
-use rusqlite::types::Value;
-use std::sync::Arc;
+//! ???????????FTS + LIKE ????????
 
-pub struct Retriever {
-    vector_store: Arc<VectorStore>,
-    db_path: String,
-}
+use super::*;
 
 impl Retriever {
-    pub fn new(vector_store: Arc<VectorStore>, db_path: String) -> Self {
-        Self { vector_store, db_path }
-    }
-
-    /// 检索出相关 chunk，然后可选地为每条结果扩展句子窗口上下文
-    /// （来自同一文档的相邻 chunk）。
-    pub async fn retrieve(
-        &self,
-        request: RetrievalRequest,
-        embedding_provider: &str,
-        embedding_model: &str,
-        embedding_base_url: &str,
-        api_key: &str,
-    ) -> Result<RetrievalResult, KnowledgeBaseError> {
-        let window_size = request.window_size;
-
-        let mut result = match request.retrieval_mode {
-            RetrievalMode::Vector => {
-                self.vector_search(&request, embedding_provider, embedding_model, embedding_base_url, api_key).await
-            }
-            RetrievalMode::Keyword => {
-                self.keyword_search(&request).await
-            }
-            RetrievalMode::Hybrid => {
-                self.hybrid_search(&request, embedding_provider, embedding_model, embedding_base_url, api_key).await
-            }
-        }?;
-
-        if window_size > 0 && !result.chunks.is_empty() {
-            result.chunks = self.expand_windows(result.chunks, window_size).await?;
-        }
-
-        Ok(result)
-    }
-
-    /// 为每个检索到的 chunk 扩展最多 `window` 个相邻 chunk（左右各取，同一文档内，
-    /// 按 chunk_index 排序）。命中 chunk 的内容会被替换为拼接后的窗口内容，
-    /// 让 LLM 获得更丰富的上下文，同时不影响任何分数或排名。
-    async fn expand_windows(
-        &self,
-        chunks: Vec<RetrievedChunk>,
-        window: i32,
-    ) -> Result<Vec<RetrievedChunk>, KnowledgeBaseError> {
-        let db_path = self.db_path.clone();
-
-        // 在移动 `chunks` 之前先收集好各项标识
-        let targets: Vec<(String, String, i32)> = chunks
-            .iter()
-            .map(|c| (c.chunk.id.clone(), c.chunk.document_id.clone(), c.chunk.chunk_index))
-            .collect();
-
-        let expanded = tokio::task::spawn_blocking(move || {
-            let conn = rusqlite::Connection::open(&db_path)
-                .map_err(|e| KnowledgeBaseError::DatabaseError(e.to_string()))?;
-
-            let mut stmt = conn
-                .prepare(
-                    "SELECT content FROM chunks \
-                     WHERE document_id = ?1 AND chunk_index BETWEEN ?2 AND ?3 \
-                     ORDER BY chunk_index ASC",
-                )
-                .map_err(|e| KnowledgeBaseError::DatabaseError(e.to_string()))?;
-
-            let mut map: std::collections::HashMap<String, String> =
-                std::collections::HashMap::new();
-
-            for (chunk_id, doc_id, chunk_index) in &targets {
-                let contents: Vec<String> = stmt
-                    .query_map(
-                        rusqlite::params![doc_id, chunk_index - window, chunk_index + window],
-                        |row| row.get(0),
-                    )
-                    .map_err(|e| KnowledgeBaseError::DatabaseError(e.to_string()))?
-                    .filter_map(|r| r.ok())
-                    .collect();
-
-                map.insert(chunk_id.clone(), contents.join("\n"));
-            }
-
-            Ok::<_, KnowledgeBaseError>(map)
-        })
-        .await
-        .map_err(|e| KnowledgeBaseError::DatabaseError(format!("spawn_blocking: {}", e)))??;
-
-        let result = chunks
-            .into_iter()
-            .map(|mut c| {
-                if let Some(content) = expanded.get(&c.chunk.id) {
-                    c.chunk.content = content.clone();
-                }
-                c
-            })
-            .collect();
-
-        Ok(result)
-    }
-
     /// 纯向量相似度检索
-    async fn vector_search(
+    pub(super) async fn vector_search(
         &self,
         request: &RetrievalRequest,
         embedding_provider: &str,
@@ -153,7 +48,7 @@ impl Retriever {
     }
 
     /// 纯关键词检索，使用 SQLite FTS 或 LIKE
-    async fn keyword_search(
+    pub(super) async fn keyword_search(
         &self,
         request: &RetrievalRequest,
     ) -> Result<RetrievalResult, KnowledgeBaseError> {
@@ -187,7 +82,7 @@ impl Retriever {
     }
 
     /// 混合检索：结合向量与关键词
-    async fn hybrid_search(
+    pub(super) async fn hybrid_search(
         &self,
         request: &RetrievalRequest,
         embedding_provider: &str,
@@ -238,128 +133,9 @@ impl Retriever {
         })
     }
 
-    /// 从数据库获取知识库配置
-    #[allow(dead_code)]
-    async fn get_knowledge_base(&self, kb_id: &str) -> Result<KnowledgeBase, KnowledgeBaseError> {
-        let db_path = self.db_path.clone();
-        let kb_id = kb_id.to_string();
-        
-        tokio::task::spawn_blocking(move || {
-            let conn = rusqlite::Connection::open(&db_path)
-                .map_err(|e| KnowledgeBaseError::DatabaseError(e.to_string()))?;
-            
-            conn.query_row(
-                "SELECT id, name, description, embedding_api_config_id,
-                 chunk_size, chunk_overlap, created_at, updated_at, document_count,
-                 COALESCE(embedding_provider, ''), COALESCE(embedding_model, ''), COALESCE(embedding_base_url, '')
-                 FROM knowledge_bases WHERE id = ?1",
-                [&kb_id],
-                |row| {
-                    Ok(KnowledgeBase {
-                        id: row.get(0)?,
-                        name: row.get(1)?,
-                        description: row.get(2)?,
-                        embedding_api_config_id: row.get(3)?,
-                        chunk_size: row.get(4)?,
-                        chunk_overlap: row.get(5)?,
-                        created_at: row.get(6)?,
-                        updated_at: row.get(7)?,
-                        document_count: row.get(8)?,
-                        embedding_provider: row.get(9)?,
-                        embedding_model: row.get(10)?,
-                        embedding_base_url: row.get(11)?,
-                    })
-                }
-            ).map_err(|e| KnowledgeBaseError::NotFound(format!("Knowledge base not found: {}", e)))
-        }).await.map_err(|e| KnowledgeBaseError::DatabaseError(e.to_string()))?
-    }
-
-    /// 用 SQLite 中的元数据丰富 chunk 结果
-    /// 对应 #38 的修复：改用 JOIN 而不是 N+1 次查询
-    async fn enrich_chunks(
-        &self,
-        results: Vec<(String, String, String, f32)>, // (chunk_id, doc_id, content, score)
-        kb_id: &str,
-    ) -> Result<Vec<RetrievedChunk>, KnowledgeBaseError> {
-        let db_path = self.db_path.clone();
-        let kb_id = kb_id.to_string();
-
-        tokio::task::spawn_blocking(move || {
-            let conn = rusqlite::Connection::open(&db_path)
-                .map_err(|e| KnowledgeBaseError::DatabaseError(e.to_string()))?;
-
-            if results.is_empty() {
-                return Ok(Vec::new());
-            }
-
-            // 构建一条带 JOIN 的查询，一次性拿到所有元数据
-            let placeholders: String = results.iter()
-                .map(|_| "?")
-                .collect::<Vec<_>>()
-                .join(",");
-
-            let chunk_ids: Vec<&str> = results.iter()
-                .map(|(id, _, _, _)| id.as_str())
-                .collect();
-
-            let query = format!(
-                r#"
-                SELECT c.id, c.chunk_index, c.token_count,
-                       COALESCE(d.filename, 'Unknown') as filename
-                FROM chunks c
-                LEFT JOIN documents d ON c.document_id = d.id
-                WHERE c.id IN ({})
-                "#,
-                placeholders
-            );
-
-            let mut stmt = conn.prepare(&query)
-                .map_err(|e| KnowledgeBaseError::DatabaseError(e.to_string()))?;
-
-            let metadata_rows: std::collections::HashMap<String, (i32, i32, String)> = stmt
-                .query_map(rusqlite::params_from_iter(chunk_ids), |row| {
-                    let id: String = row.get(0)?;
-                    let chunk_index: i32 = row.get(1)?;
-                    let token_count: i32 = row.get(2)?;
-                    let filename: String = row.get(3)?;
-                    Ok((id, (chunk_index, token_count, filename)))
-                })
-                .map_err(|e| KnowledgeBaseError::DatabaseError(e.to_string()))?
-                .filter_map(|r| r.ok())
-                .collect();
-
-            let chunks: Vec<RetrievedChunk> = results
-                .into_iter()
-                .map(|(chunk_id, doc_id, content, score)| {
-                    let (chunk_index, token_count, filename) = metadata_rows
-                        .get(&chunk_id)
-                        .cloned()
-                        .unwrap_or((0, 0, "Unknown".to_string()));
-
-                    RetrievedChunk {
-                        chunk: Chunk {
-                            id: chunk_id,
-                            document_id: doc_id.clone(),
-                            kb_id: kb_id.clone(),
-                            content,
-                            chunk_index,
-                            token_count,
-                        },
-                        score,
-                        vector_score: Some(score),
-                        keyword_score: None,
-                        document_filename: filename,
-                    }
-                })
-                .collect();
-
-            Ok(chunks)
-        }).await.map_err(|e| KnowledgeBaseError::DatabaseError(e.to_string()))?
-    }
-
     /// 使用 FTS5（全文检索）进行搜索 —— 阻塞版本
     /// 对应 #37 的修复：对用户查询中的 FTS5 特殊字符做转义
-    fn search_with_fts_blocking(
+    pub(super) fn search_with_fts_blocking(
         conn: &rusqlite::Connection,
         kb_id: &str,
         query: &str,
@@ -443,7 +219,7 @@ impl Retriever {
 
     /// 使用 LIKE 查询进行搜索（FTS 不可用时的回退方案）—— 阻塞版本
     /// 对应 #37 的修复：对用户查询中的 LIKE 通配符做转义
-    fn search_with_like_blocking(
+    pub(super) fn search_with_like_blocking(
         conn: &rusqlite::Connection,
         kb_id: &str,
         query: &str,
@@ -524,7 +300,7 @@ impl Retriever {
     }
 
     /// 使用 RRF（Reciprocal Rank Fusion，倒数排名融合）合并向量与关键词检索结果
-    fn merge_results(
+    pub(super) fn merge_results(
         &self,
         vector_chunks: Vec<RetrievedChunk>,
         keyword_chunks: Vec<RetrievedChunk>,
@@ -572,123 +348,5 @@ impl Retriever {
         results.truncate(top_k as usize);
         
         results
-    }
-}
-
-/// 用检索到的 chunk 为 LLM 构建上下文
-#[allow(dead_code)]
-pub fn build_context(chunks: &[RetrievedChunk], query: &str) -> String {
-    if chunks.is_empty() {
-        return query.to_string();
-    }
-    
-    let mut context_parts = vec![
-        "基于以下参考文档回答问题：".to_string(),
-        String::new(),
-    ];
-    
-    for (i, chunk) in chunks.iter().enumerate() {
-        context_parts.push(format!(
-            "[文档 {}: {}]\n{}",
-            i + 1,
-            chunk.document_filename,
-            chunk.chunk.content
-        ));
-        context_parts.push(String::new());
-    }
-    
-    context_parts.push("---".to_string());
-    context_parts.push(String::new());
-    context_parts.push(format!("问题：{}", query));
-    
-    context_parts.join("\n")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::knowledge_base::search_text::tokenize_for_fts;
-
-    fn setup_keyword_db() -> rusqlite::Connection {
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
-        conn.execute_batch(
-            r#"
-            CREATE TABLE documents (
-                id TEXT PRIMARY KEY,
-                filename TEXT NOT NULL
-            );
-            CREATE TABLE chunks (
-                id TEXT PRIMARY KEY,
-                document_id TEXT NOT NULL,
-                kb_id TEXT NOT NULL,
-                content TEXT NOT NULL,
-                chunk_index INTEGER NOT NULL,
-                token_count INTEGER NOT NULL
-            );
-            CREATE VIRTUAL TABLE chunks_fts USING fts5(
-                kb_id UNINDEXED,
-                content,
-                tokenize='unicode61 remove_diacritics 2'
-            );
-            INSERT INTO documents (id, filename) VALUES ('doc-1', '英语教材.docx');
-            "#,
-        )
-        .unwrap();
-
-        let chunks = [
-            (
-                "chunk-irrelevant",
-                "spaceship 是由 space 和 ship 构成的合成词。",
-                0,
-            ),
-            (
-                "chunk-answer",
-                "⑤ better（词性：动词；词义：改善，使更好）。",
-                1,
-            ),
-        ];
-        for (id, content, index) in chunks {
-            conn.execute(
-                "INSERT INTO chunks (id, document_id, kb_id, content, chunk_index, token_count)
-                 VALUES (?1, 'doc-1', 'kb-1', ?2, ?3, 20)",
-                rusqlite::params![id, content, index],
-            )
-            .unwrap();
-            let rowid = conn.last_insert_rowid();
-            conn.execute(
-                "INSERT INTO chunks_fts (rowid, kb_id, content) VALUES (?1, 'kb-1', ?2)",
-                rusqlite::params![rowid, tokenize_for_fts(content)],
-            )
-            .unwrap();
-        }
-
-        conn
-    }
-
-    #[test]
-    fn chinese_fts_question_finds_answer_without_exact_sentence_match() {
-        let conn = setup_keyword_db();
-        let chunks = Retriever::search_with_fts_blocking(
-            &conn,
-            "kb-1",
-            "根据教材，第16题中第二个 better 是什么词性、意思是什么？",
-            5,
-        )
-        .unwrap();
-
-        assert!(!chunks.is_empty());
-        assert_eq!(chunks[0].chunk.id, "chunk-answer");
-        assert!(chunks[0].keyword_score.unwrap_or_default() > 0.0);
-    }
-
-    #[test]
-    fn like_fallback_matches_individual_chinese_terms() {
-        let conn = setup_keyword_db();
-        let chunks =
-            Retriever::search_with_like_blocking(&conn, "kb-1", "请回答 better 的词性和意思", 5)
-                .unwrap();
-
-        assert_eq!(chunks.len(), 1);
-        assert_eq!(chunks[0].chunk.id, "chunk-answer");
     }
 }
