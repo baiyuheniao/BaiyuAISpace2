@@ -347,29 +347,33 @@ BaiyuAISpace2/
 │   │   └── commands.rs         # Tauri 命令入口
 │   ├── mcp/                    # MCP 服务器管理、工具调用与内置工具（含 file_tools）
 │   ├── local_model/            # Ollama 安装/服务/模型管理 + LM Studio 集成
+│   │   └── ollama_service/     # install（检测/下载/三平台安装）、service（启停/状态）
 │   ├── skills/                 # Skill 存储 + 资源文件
 │   ├── importer/               # 迁移中心后端（导入外部 Agent 配置）
+│   │                           # 子模块：mcp_config / skill_parse / discovery / commands
 │   ├── subscription/           # 订阅凭证导入（Codex / Claude Code / Kimi Code）与额度查询
+│   │                           # 子模块：providers / keychain / quota / commands
 │   ├── app_update/             # 应用内自动更新检测
 │   ├── constants.rs            # 跨领域共享的超时/重试常量
 │   ├── workspace/              # Agent Team 后端
-│   │   ├── commands/           # 按职责拆分：agent_loop / approvals / messaging / tools / worktree / state
+│   │   ├── commands/           # 按职责拆分：agent_loop/（wake：唤醒流程）、approvals/（requests + danger）、
+│   │   │                       # messaging / tools/（每类工具一个文件）/ worktree / state
 │   │   ├── meeting.rs          # 圆桌会议逻辑
 │   │   ├── db/                 # 存储层，按表分文件：workspaces / agents / tasks /
 │   │   │                       # messages / logs / pending_events
 │   │   └── types.rs
 │   ├── scheduler/              # 定时任务后端
-│   │   ├── commands.rs         # Tauri 命令 + 后台轮询循环
+│   │   ├── commands/           # Tauri 命令（mod）、时间计算（timing）、扫描循环（runner）
 │   │   ├── db.rs               # 数据库操作
 │   │   └── types.rs            # 数据库类型定义
 │   └── knowledge_base/         # RAG 后端
-│       ├── commands.rs         # 知识库 Tauri 命令
-│       ├── document.rs         # PDF/Word/PPT/Excel 等文档解析
+│       ├── commands/           # 知识库 Tauri 命令（knowledge_bases / documents / search）
+│       ├── document/           # PDF/Word/PPT/Excel 解析（parsers）+ 分块（split）
 │       ├── embedding.rs        # Embedding API 调用
-│       ├── retrieval.rs        # 混合检索（流式 top-k 堆）
+│       ├── retrieval/          # 混合检索（search：向量/关键词/融合；chunks：补全与窗口）
 │       ├── reranker.rs         # Cohere 兼容精排
 │       ├── search_text.rs      # 关键词分词 / FTS
-│       ├── db.rs               # 向量存储
+│       ├── db/                 # 向量存储（tables：建表与写入；search：top-k 检索）
 │       └── types.rs
 └── package.json
 ```
