@@ -5,6 +5,23 @@
 //! 一次 Agent 唤醒的完整处理流程
 
 use super::*;
+// ============ 子模块 ============
+//
+// - guardrail: 唤醒频率护栏
+// - rounds: 一轮推理的两种结果（最终正文 / 工具调用）
+// - finalize: 轮数上限内的无工具强制收尾
+// - aftermath: 收尾善后（scratchpad 落盘、状态复位）
+
+mod aftermath;
+mod finalize;
+mod guardrail;
+mod rounds;
+
+use aftermath::*;
+use finalize::*;
+use guardrail::*;
+use rounds::*;
+
 
 /// 一次"唤醒"：重新加载 Agent 当前配置，回放跟它相关的消息历史，然后
 /// 在模型调用和工具执行之间反复交替（受 `MAX_ROUNDS_PER_WAKE` 约束），
@@ -30,71 +47,8 @@ pub(crate) async fn process_agent_wake(
         return Ok(());
     }
 
-    // 唤醒频率护栏：滑动窗口内唤醒次数超阈值就自动暂停，防止 Agent 间来回
-    // 搭话失控、无节制消耗 API 调用。这一次触发阈值的唤醒本身也不处理。
-    {
-        let rate_state = app_handle.state::<WakeRateState>();
-        let now = Utc::now().timestamp_millis();
-        let window_start = now - WAKE_RATE_WINDOW_SECS * 1000;
-        let exceeded = {
-            let mut map = rate_state.0.lock().unwrap();
-            let entry = map.entry(agent_id.to_string()).or_default();
-            entry.retain(|&t| t >= window_start);
-            entry.push_back(now);
-            entry.len() > MAX_WAKES_PER_WINDOW
-        };
-        if exceeded {
-            // 连续触发计数：中间只要有一次唤醒没撞阈值（见下方 else 分支），
-            // 这个计数就会被清零——"连续"指的是一次冷却恢复后立刻又撞线，
-            // 而不是历史上累计撞过几次。
-            let (consecutive_trips, token) = {
-                let pause_state = app_handle.state::<AutoPauseState>();
-                let mut map = pause_state.0.lock().unwrap();
-                let entry = map.entry(agent_id.to_string()).or_default();
-                entry.consecutive_trips += 1;
-                entry.token += 1;
-                (entry.consecutive_trips, entry.token)
-            };
-            let escalated = consecutive_trips >= WAKE_RATE_ESCALATION_THRESHOLD;
-            let cooldown_secs = if escalated { WAKE_RATE_ESCALATED_COOLDOWN_SECS } else { WAKE_RATE_COOLDOWN_SECS };
-
-            log::warn!(
-                "[workspace] Agent「{}」{} 秒内被唤醒超过 {} 次，自动暂停以防失控（连续第 {} 次触发，冷却 {} 秒{}）",
-                agent.name, WAKE_RATE_WINDOW_SECS, MAX_WAKES_PER_WINDOW, consecutive_trips, cooldown_secs,
-                if escalated { "，已升级" } else { "" }
-            );
-            set_agent_status(app_handle, agent_id, AgentStatus::Paused).await;
-            insert_workspace_log(
-                app_handle,
-                workspace_id,
-                Some(agent_id.to_string()),
-                "auto_paused",
-                format!(
-                    "「{}」{} 秒内被唤醒超过 {} 次，已自动暂停（防止无节制消耗 API 调用），{} 分钟后自动恢复{}",
-                    agent.name, WAKE_RATE_WINDOW_SECS, MAX_WAKES_PER_WINDOW, cooldown_secs / 60,
-                    if escalated { "（连续多次触发，已升级为长冷却，已通知主 Agent）" } else { "" }
-                ),
-            )
-            .await;
-            if escalated {
-                notify_main_agent_of_guardrail_escalation(app_handle, workspace_id, agent_id, consecutive_trips).await;
-            }
-
-            let app_handle = app_handle.clone();
-            let workspace_id = workspace_id.to_string();
-            let agent_id = agent_id.to_string();
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_secs(cooldown_secs as u64)).await;
-                auto_resume_after_cooldown(&app_handle, &workspace_id, &agent_id, token).await;
-            });
-            return Ok(());
-        } else {
-            // 正常唤醒（没撞阈值）：连续触发的记录清零，下次再撞线重新从 1 计起。
-            let pause_state = app_handle.state::<AutoPauseState>();
-            if let Some(entry) = pause_state.0.lock().unwrap().get_mut(agent_id) {
-                entry.consecutive_trips = 0;
-            };
-        }
+    if enforce_wake_rate_guardrail(app_handle, workspace_id, &agent, agent_id).await {
+        return Ok(());
     }
 
     log::info!(
@@ -330,226 +284,66 @@ pub(crate) async fn process_agent_wake(
 
         match outcome {
             TurnOutcome::Text(text) => {
-                // 空文本不算交卷：思考型模型（qwen3.5 经 Ollama 等）可能把整轮
-                // 输出都写进 reasoning 字段、content 为空。此前这里照样标记
-                // produced_final_text 并收工，表现为"Agent 明明跑了，工作区却
-                // 一条消息都没有"的静默失败。现在改为跳出循环但不标记完成，
-                // 交给下面的无工具强制收尾轮再逼一次真答案。
-                if text.trim().is_empty() {
-                    log::warn!(
-                        "[workspace] Agent「{}」返回空文本回复（疑似思考型模型把输出埋进 reasoning 字段），转入强制收尾轮",
-                        agent.name
-                    );
-                    break;
+                if deliver_final_text(
+                    app_handle,
+                    &agent,
+                    workspace_id,
+                    agent_id,
+                    pass_thinking,
+                    &round_thinking,
+                    stop_reason,
+                    &mut native_messages,
+                    text,
+                )
+                .await
+                {
+                    produced_final_text = true;
                 }
-                log::info!(
-                    "[workspace] Agent「{}」产出最终回复 ({} 字符)",
-                    agent.name, text.len()
-                );
-                // 截断/拦截的回复不能当正常收尾：把原因带到消息里，用户才知道
-                // 自己看到的是半截答案，而不是模型本来就这么短。
-                let text = match stop_reason.as_deref() {
-                    Some(reason) if crate::llm::stop_reason_is_incomplete(Some(reason)) => {
-                        log::warn!(
-                            "[workspace] Agent「{}」回复未正常结束: {}",
-                            agent.name, reason
-                        );
-                        format!(
-                            "{}\n\n（本轮回复未完整结束：{}）",
-                            text.trim_end(),
-                            crate::llm::stop_reason_notice(reason)
-                        )
-                    }
-                    _ => text,
-                };
-                append_text_reply(&agent.provider, &mut native_messages, &text, Some(&round_thinking), pass_thinking);
-                send_workspace_message_with_thinking(app_handle, workspace_id, agent_id, "user", &text, &round_thinking).await;
-                produced_final_text = true;
                 break;
             }
             TurnOutcome::ToolCalls(calls) => {
-                log::info!(
-                    "[workspace] Agent「{}」调用 {} 个工具: {}",
-                    agent.name, calls.len(),
-                    calls.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", ")
-                );
-                let mut results = Vec::with_capacity(calls.len());
-                for call in &calls {
-                    insert_workspace_log(
-                        app_handle,
-                        workspace_id,
-                        Some(agent_id.to_string()),
-                        "tool_call",
-                        if call.name.starts_with("memory_") {format!("调用记忆工具 {}（正文不写入工具审计）",call.name)} else {format!("调用工具 {} 参数: {}", call.name, call.arguments)},
-                    )
-                    .await;
-                    let result = dispatch_tool_call(app_handle, &workspace, &agent, call, cancel, &round_thinking).await;
-                    log::debug!(
-                        "[workspace] 工具 {} 返回: {}",
-                        call.name,
-                        result.to_string().chars().take(200).collect::<String>()
-                    );
-                    results.push(result);
-                }
-                // 采集非 workspace 内部工具的调用摘要（参数截 60 字符、结果
-                // 截 150 字符），唤醒结束后写入 scratchpad 作跨唤醒工作记忆
-                for (call, result) in calls.iter().zip(results.iter()) {
-                    if !call.name.starts_with("workspace_") {
-                        let args: String = call.arguments.to_string().chars().take(60).collect();
-                        let res: String = result.to_string().chars().take(150).collect();
-                        wake_tool_notes.push(format!("- {}({}) → {}", call.name, args, res));
-                    }
-                }
-                // 获批的轮数扩容当场生效：提高本次唤醒的剩余配额
-                for (call, result) in calls.iter().zip(results.iter()) {
-                    if call.name == "workspace_request_more_rounds" {
-                        if let Some(extra) = result.get("extra_rounds").and_then(|v| v.as_u64()) {
-                            max_tool_rounds += extra as u32;
-                            log::info!(
-                                "[workspace] Agent「{}」获批追加 {} 轮工具调用，本次唤醒上限提升至 {}",
-                                agent.name, extra, max_tool_rounds
-                            );
-                        }
-                    }
-                }
-                // 会议签到轮与轮数申请轮不占普通工具轮配额——申请扩容这个
-                // 动作本身如果还要烧一轮配额，临门一脚的申请就永远发不出去
-                let exempt_round = calls
-                    .iter()
-                    .all(|c| matches!(
-                        c.name.as_str(),
-                        "workspace_meeting" | "workspace_meeting_checkin" | "workspace_request_more_rounds"
-                    ))
-                    && results.iter().all(|r| r.get("error").is_none());
-                if !exempt_round {
-                    counted_rounds += 1;
-                }
-                append_tool_round(&agent.provider, &mut native_messages, &calls, &results, raw_blocks_to_replay(&round_thinking, pass_thinking));
-
-                // 配额将尽提醒：模型自己感知不到还剩几轮，没有这个提示，
-                // workspace_request_more_rounds 工具就永远不会在最需要的时刻
-                // 被想起。只在"恰好还剩 1 轮"时插入——获批扩容后上限变大，
-                // 下次逼近新上限时会再触发一次，语义正好。
-                if counted_rounds + 1 == max_tool_rounds {
-                    let hint = if agent.role == AgentRole::Sub {
-                        "【系统】提醒：你本次唤醒的工具调用轮数配额只剩最后 1 轮。若任务尚未完成且确有必要，\
-                         可调用 workspace_request_more_rounds 向主 Agent 申请追加轮数（申请本身不消耗配额）；\
-                         否则请利用最后一轮后直接给出最终回复。"
-                    } else {
-                        "【系统】提醒：你本次唤醒的工具调用轮数配额只剩最后 1 轮，请尽快基于已有信息收尾并给出最终回复。"
-                    };
-                    let warn = ChatMessage {
-                        id: uuid::Uuid::new_v4().to_string(),
-                        role: "user".to_string(),
-                        content: hint.to_string(),
-                        timestamp: chrono::Utc::now().timestamp_millis(),
-                        error: None,
-                        images: vec![],
-                        videos: vec![],
-                        thinking: None,
-                        thinking_blocks: None,
-                        token_usage: None,
-                        tool_calls: None,
-                    };
-                    native_messages.extend(build_native_messages(&agent.provider, std::slice::from_ref(&warn), false));
-                }
+                handle_tool_call_round(
+                    app_handle,
+                    &workspace,
+                    &agent,
+                    workspace_id,
+                    agent_id,
+                    cancel,
+                    calls,
+                    &round_thinking,
+                    pass_thinking,
+                    &mut native_messages,
+                    &mut wake_tool_notes,
+                    &mut max_tool_rounds,
+                    &mut counted_rounds,
+                )
+                .await;
             }
         }
     }
 
     if !produced_final_text && !cancel.is_cancelled() {
-        log::warn!(
-            "Workspace agent {} 在轮数上限内没有给出最终回复，进入无工具强制收尾轮（计数 {} 轮 / 总 {} 轮）",
+        if let Err(error) = run_forced_final_round(
+            app_handle,
+            &agent,
+            workspace_id,
             agent_id,
-            counted_rounds,
-            total_rounds
-        );
-        // 强制交卷轮：此前工具轮配额烧完就直接结束，整轮唤醒的成果原地蒸发
-        // ——已抓取的所有工具结果被丢弃，工作区一条消息都收不到（日报助手
-        // 实测：8 轮全花在逐个 fetch 网页上，报告永远写不出来）。这里追加
-        // 一条明确的"预算用完，立即交卷"指令，再跑一轮**不带任何工具**的
-        // 推理：请求里没有 tools 字段，模型没有再发起调用的原生手段，只能
-        // 基于已经拿到的结果给出文字回复。
-        let nudge = ChatMessage {
-            id: uuid::Uuid::new_v4().to_string(),
-            role: "user".to_string(),
-            content: "【系统】本次唤醒的工具调用配额已用完。请立即基于以上已获得的全部工具结果，直接给出你的最终回复；如信息不完整，说明还缺什么即可，不要再尝试调用任何工具。".to_string(),
-            timestamp: chrono::Utc::now().timestamp_millis(),
-            error: None,
-            images: vec![],
-            videos: vec![],
-            thinking: None,
-            thinking_blocks: None,
-            token_usage: None,
-            tool_calls: None,
-        };
-        native_messages.extend(build_native_messages(&agent.provider, std::slice::from_ref(&nudge), false));
-
-        let finalization = run_turn_with_cancel(
-            &agent.provider,
-            &agent.model,
+            cancel,
+            &system_prompt,
             &api_key,
-            &agent.base_url,
-            Some(&system_prompt),
-            &native_messages,
-            &[],
-            agent.max_tokens.map(|v| v.max(1) as u32),
-            agent.enable_thinking,
-            false,
             pass_thinking,
-            Some(cancel),
+            &mut native_messages,
+            counted_rounds,
+            total_rounds,
         )
         .await
-        .map_err(|e| e.to_string());
-
-        match require_forced_final_text(finalization) {
-            Ok((text, thinking)) => {
-                log::info!(
-                    "[workspace] Agent「{}」强制收尾轮产出回复 ({} 字符)",
-                    agent.name,
-                    text.len()
-                );
-                append_text_reply(&agent.provider, &mut native_messages, &text, Some(&thinking), pass_thinking);
-                send_workspace_message_with_thinking(app_handle, workspace_id, agent_id, "user", &text, &thinking).await;
-            }
-            Err(error) => {
-                log::warn!("[workspace] Agent「{}」强制收尾失败: {}", agent.name, error);
-                finalization_failure = Some(error);
-            }
+        {
+            finalization_failure = Some(error);
         }
     }
 
-    // 跨唤醒工作记忆：把本次唤醒的工具调用摘要自动落入 scratchpad——不再
-    // 指望模型自觉调用 workspace_scratchpad 记备忘。追加块限 1500 字符，
-    // scratchpad 总量超 6000 字符时从最旧的开头裁剪，防止无限膨胀。
     if !wake_tool_notes.is_empty() && !cancel.is_cancelled() {
-        let mut block = format!(
-            "\n【{} 唤醒的工具调用记录（系统自动记录）】\n{}",
-            chrono::Local::now().format("%m-%d %H:%M"),
-            wake_tool_notes.join("\n")
-        );
-        if block.chars().count() > 1500 {
-            block = block.chars().take(1500).collect();
-        }
-        let db_state = app_handle.state::<DbState>();
-        let db = db_state.0.lock().await;
-        if let Ok(conn) = db::open_conn(&db.path) {
-            let current = db::get_scratchpad(&conn, agent_id).unwrap_or_default();
-            let mut merged = format!("{}{}", current, block);
-            let total = merged.chars().count();
-            if total > 6000 {
-                merged = merged.chars().skip(total - 6000).collect();
-            }
-            if let Err(e) = db::set_scratchpad(&conn, agent_id, &merged) {
-                log::warn!("[workspace] Agent「{}」自动写入 scratchpad 失败: {}", agent.name, e);
-            } else {
-                log::debug!(
-                    "[workspace] Agent「{}」本次唤醒的 {} 条工具记录已自动写入 scratchpad",
-                    agent.name,
-                    wake_tool_notes.len()
-                );
-            }
-        }
+        flush_tool_notes_to_scratchpad(app_handle, &agent, agent_id, &wake_tool_notes).await;
     }
 
     // 旧实现会在强制收尾失败后继续返回 Ok，并把 Agent 复位为 Idle，造成
@@ -563,15 +357,6 @@ pub(crate) async fn process_agent_wake(
     // 管理，散会时协调器自己会还原与会者状态），也别覆盖 Paused——用户在
     // 这轮进行中按下的"暂停"是紧急停止，如果这里照旧复位成 Idle，暂停就
     // 会在当前轮跑完的瞬间自动失效，下一条消息照常把它唤醒。
-    let blocking = matches!(
-        load_agent(app_handle, agent_id).await,
-        Ok(Some(WorkspaceAgent {
-            status: AgentStatus::Sleeping | AgentStatus::Meeting | AgentStatus::Paused,
-            ..
-        }))
-    );
-    if !blocking {
-        set_agent_status(app_handle, agent_id, AgentStatus::Idle).await;
-    }
+    restore_idle_status_unless_blocked(app_handle, agent_id).await;
     Ok(())
 }
